@@ -235,7 +235,7 @@ yourself, or anything where spinning up a separate agent adds no value.
   `portico delegate --resume <child_id> --task "<refinement>"`. It re-runs that child in its
   existing worktree, regenerates the diff, re-runs tests, and recomputes the group (for a
   split group it also re-runs the fan-in merge). Needs an adapter that supports session
-  resume (Claude does) and the worktree still present.
+  resume (Claude and Codex do) and the worktree still present.
 - To continue partial work when the adapter has no native session to resume, use
   `portico delegate --continue <run_id> --task "<refinement>"`. It re-runs the target agent in
   the same existing worktree, appends the new task with a `[continue]` marker, regenerates the

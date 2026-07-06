@@ -65,6 +65,24 @@ if (args.includes("--echo-argv-json")) {
   process.exit(0);
 }
 
+// codex exec --json mode (non-echo): emit a Codex-style JSONL trace so the codex adapter can
+// capture the native thread id (`thread.started`) and tests can exercise resume end to end.
+// On a resume run (argv contains `resume <id> -`) the assembled argv is echoed back as the
+// agent message so tests can assert the exact arg structure — e.g. that --sandbox is absent
+// even under autoEdit (resume isn't a --sandbox flag; codex restores the persisted policy).
+if (args.includes("exec") && args.includes("--json") && !args.includes("--echo-argv-json")) {
+  const resumeIdx = args.indexOf("resume");
+  const resumedId = resumeIdx !== -1 ? args[resumeIdx + 1] : null;
+  const threadId = resumedId ?? "fake-codex-1";
+  const msgText = resumedId ? JSON.stringify(args) : "Echo from fake-agent.";
+  process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: threadId }) + "\n");
+  process.stdout.write(
+    JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: msgText } }) + "\n",
+  );
+  process.stdout.write(JSON.stringify({ type: "turn.completed", usage: {} }) + "\n");
+  process.exit(0);
+}
+
 if (args.includes("--cli-error-ok")) {
   process.stderr.write("CLI error: bubbletea: error opening TTY: bubbletea: could not open TTY\n");
   process.exit(0);

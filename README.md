@@ -445,7 +445,7 @@ Portico is stateless by default; pass a `sessionId` to continue a prior turn:
 - `GET /sessions` lists records; `DELETE /sessions/:id` forgets one.
 
 Records live in memory for the daemon's lifetime (file-backed persistence is a planned
-switch; Codex resume is not wired yet). Details in
+switch). Details in
 [`docs/session-management-plan.md`](docs/session-management-plan.md).
 
 ## Discovery
@@ -484,8 +484,10 @@ export interface AgentAdapter {
 - **stream-json** — parses Claude Code's `claude -p --output-format stream-json
   --include-partial-messages`: token-level `content` / `reasoning` deltas, `tool_call` /
   `tool_result` events, and `--resume`-based session continuity. Drives `claude`.
-- **codex** — driven through generic-cli; its structured protocol and resume are deferred
-  until the non-interactive contract is confirmed stable.
+- **codex** — driven through `codex exec --json`; its structured protocol is deferred until
+  the non-interactive contract is confirmed stable. Resume continues a prior session via
+  `codex exec resume <id>` (the native `thread_id` is captured from `thread.started` and
+  pinned; resume omits `--sandbox` since codex restores the session's persisted policy).
 - **gemini / antigravity / opencode / cursor** — driven through generic-cli non-interactive modes.
   Antigravity is discovered as `agy` first, then `antigravity`; `PORTICO_ANTIGRAVITY_PATH`
   can pin an explicit binary. Its persistent CLI settings live under
@@ -549,6 +551,6 @@ configuration, individual child resume/iteration, folded run listing, cascade
 cancel/discard for groups, and task splitting with fan-in merge (integration-worktree
 three-way merge, `conflict` status, apply-all, and an optional agent-agnostic judge). Not
 yet included: Web UI, MCP server, cloud workers, automatic PRs, LAN pairing, file-backed
-session persistence, Codex resume, an Electron auto-installer, and a cloud relay.
+session persistence, an Electron auto-installer, and a cloud relay.
 
 MIT licensed.

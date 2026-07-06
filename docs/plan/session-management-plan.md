@@ -1,7 +1,7 @@
 # Session management plan
 
 Status: **in progress** — v1 scope is Claude-first, in-memory store with a file-backed
-store as a later switch. Codex resume is deferred.
+store as a later switch. Codex resume ships via `codex exec resume <id>`.
 
 ## Problem
 
@@ -92,7 +92,8 @@ interface SessionStore {
   call `ctx.onAgentSession`; if `ctx.resumeSessionId` and `provider.resumeArgs`, append the
   resume args. The new prompt still streams in on stdin as the next turn.
 - The generic-cli engine also honors `ctx.sessionId` for `start` (so the Portico id is
-  consistent across providers) but does not capture/resume — that's how Codex stays "later".
+  consistent across providers) but does not capture/resume — providers that need resume
+  implement it in their own adapter (Codex's JSON-stream adapter captures `thread.started`).
 
 ## Orchestration — `@portico/daemon`
 
@@ -145,4 +146,6 @@ hides the id plumbing is a nice-to-have (deferred with M4).
 5. **examples/web** — retain `sessionId`, render an accumulating transcript, support follow-up.
    ✅ scope
 6. `FileSessionStore` for cross-restart persistence — *deferred switch*.
-7. Codex resume (its own session mechanism) — *deferred*.
+7. Codex resume via `codex exec resume <id>` — ✅ done. The JSON-stream adapter captures the
+   native `thread_id` from `thread.started` and pins it; resume builds `exec resume <id> -`
+   and omits `--sandbox` (codex restores the session's persisted `sandbox_policy`).

@@ -48,7 +48,7 @@ Legend: ✅ shipped · 🟡 partial · ⬜ planned · 🔮 later / deferred
 - **openclaw / hermes** — discovery + capability display only; runs end with a clear
   `adapter_unsupported` error rather than hanging. ✅
 - Per-provider capability display. ✅
-- _Remaining:_ Codex structured protocol + Codex resume — see below.
+- _Remaining:_ Codex structured protocol — see below.
 
 ### CLI (`@portico/cli`) ✅
 
@@ -85,8 +85,13 @@ Legend: ✅ shipped · 🟡 partial · ⬜ planned · 🔮 later / deferred
 ### M4 leftovers — Codex parity ⬜
 
 - Codex structured protocol (reasoning / tool events) instead of generic-cli stdout.
-- Codex resume via its own session mechanism.
 - _Deferred until Codex's non-interactive contract is confirmed stable._
+
+### Codex resume ✅
+
+- `codex exec resume <id> -` continues a prior session; the adapter captures the native
+  `thread_id` from `thread.started` and pins it. Resume omits `--sandbox` — codex restores
+  the session's persisted `sandbox_policy`/`approval_policy`.
 
 ### M5 — LAN & security enhancements 🟡 → ⬜
 
@@ -143,7 +148,7 @@ subagent / Workflow 的**读侧 / 产文本 / 进程内**轻量 fan-out 互补�
 | M1 Core library | discovery, runner, generic-cli, events | ✅ done |
 | M2 Daemon | start, health/agents/chat/reload, CORS, timeout | ✅ done |
 | M3 Client SDK | client, typed errors, async `chat()`, in-process | ✅ done |
-| M4 Adapters | generic-cli, stream-json (Claude), detect-only | 🟡 Codex structured/resume left |
+| M4 Adapters | generic-cli, stream-json (Claude), detect-only | 🟡 Codex structured left; Codex resume ✅ |
 | M5 LAN & security | token + LAN refusal done; pairing code | 🟡 pairing left |
 | Sessions | in-memory resume done; file store + helper | 🟡 persistence left |
 | Fan-out P1 | parallel compare, concurrency pool, event merge | ✅ done |

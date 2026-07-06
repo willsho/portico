@@ -124,6 +124,47 @@ test("codex adapter appends edit args only when autoEdit is set", async () => {
   assert.deepEqual(await argvWith(true), ["--echo-argv-json", "--sandbox", "workspace-write"]);
 });
 
+test("codex adapter captures the thread id and forwards resume args", async () => {
+  const entry: AgentEntry = {
+    provider: "codex",
+    displayName: "Codex",
+    available: true,
+    path: FAKE_AGENT,
+    protocols: ["json-stream"],
+  };
+
+  // First turn: the adapter should surface codex's native thread id (capture → pin).
+  let captured: string | undefined;
+  await collect(
+    runCodexJson(codexProvider, { provider: "codex", messages: [{ role: "user", content: "hi" }] }, entry, {
+      onAgentSession: (id) => {
+        captured = id;
+      },
+    }),
+  );
+  assert.equal(captured, "fake-codex-1");
+
+  // Resume: the adapter should build `codex exec resume <id> - --json --skip-git-repo-check`.
+  // autoEdit is set to assert --sandbox is NOT forwarded — `resume` has no --sandbox flag and
+  // codex restores the session's persisted sandbox_policy. The fake agent echoes the assembled
+  // argv back as the agent message so we can inspect the exact structure.
+  const resumed = await collect(
+    runCodexJson(
+      codexProvider,
+      { provider: "codex", messages: [{ role: "user", content: "again" }], options: { autoEdit: true } },
+      entry,
+      { resumeSessionId: "sess-9" },
+    ),
+  );
+  const text = resumed
+    .filter((e) => e.type === "content")
+    .map((e) => (e.type === "content" ? e.delta : ""))
+    .join("");
+  const argv = JSON.parse(text) as string[];
+  assert.deepEqual(argv, ["exec", "resume", "sess-9", "-", "--json", "--skip-git-repo-check"]);
+  assert.ok(!argv.includes("--sandbox"), "resume must not pass --sandbox (codex restores the persisted policy)");
+});
+
 test("antigravity adapter uses print mode and passes the prompt through stdin", async () => {
   const entry: AgentEntry = {
     provider: "antigravity",
