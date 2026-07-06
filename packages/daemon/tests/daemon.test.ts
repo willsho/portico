@@ -138,6 +138,55 @@ test("session: /chat opens a session, follow-up resumes, /sessions lists and del
   }
 });
 
+test("codex session: /chat opens, follow-up resumes via codex exec resume", async () => {
+  const d = createDaemon({
+    config: { port: 0, reloadIntervalMs: 0 },
+    env: { ...process.env, PORTICO_CODEX_PATH: FAKE_AGENT },
+    logger: () => {},
+  });
+  const info = await d.start();
+  try {
+    // First turn — codex emits thread.started; the adapter captures the thread id and pins it.
+    const res1 = await fetch(`${info.url}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "codex", messages: [{ role: "user", content: "echo hi" }] }),
+    });
+    assert.equal(res1.status, 200);
+    const sid = res1.headers.get("x-portico-session");
+    assert.ok(sid, "expected an X-Portico-Session header");
+    const ev1 = parseNdjson(await res1.text());
+    assert.equal(ev1[0]?.type, "start");
+
+    // The session is active with codex's native thread id pinned and one turn recorded.
+    const listed = (await (await fetch(`${info.url}/sessions`)).json()) as {
+      sessions: Array<{ id: string; status: string; agentSessionId?: string; turns: number }>;
+    };
+    const rec = listed.sessions.find((s) => s.id === sid);
+    assert.ok(rec);
+    assert.equal(rec.status, "active");
+    assert.equal(rec.agentSessionId, "fake-codex-1");
+    assert.equal(rec.turns, 1);
+
+    // Follow-up with the same id resumes — the daemon passes the pinned thread id via
+    // `codex exec resume <id> -`, which the fake agent echoes back as the assembled argv.
+    const res2 = await fetch(`${info.url}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "codex", sessionId: sid, messages: [{ role: "user", content: "again" }] }),
+    });
+    assert.equal(res2.headers.get("x-portico-session"), sid);
+    const text2 = parseNdjson(await res2.text())
+      .filter((e) => e.type === "content")
+      .map((e) => (e.type === "content" ? e.delta : ""))
+      .join("");
+    const argv = JSON.parse(text2) as string[];
+    assert.deepEqual(argv, ["exec", "resume", "fake-codex-1", "-", "--json", "--skip-git-repo-check"]);
+  } finally {
+    await d.stop();
+  }
+});
+
 test("POST /chat rejects a malformed body", async () => {
   const res = await fetch(`${base}/chat`, {
     method: "POST",

@@ -40,6 +40,11 @@ export const codexProvider: AgentProvider = {
   // known here, so we pass any value through rather than risk false-rejecting a valid one.
   modelArgs: (model) => ["--model", model],
   effortArgs: (effort) => ["-c", `model_reasoning_effort=${effort}`],
+  // `codex exec resume <id> -` — the `resume` subcommand takes the session id and prompt
+  // positionally; `-` keeps the prompt on stdin like the non-resume path. Codex persists the
+  // session's sandbox_policy/approval_policy and restores them on resume, so resume omits
+  // --sandbox (which isn't a `resume` flag anyway). See docs/plan/session-management-plan.md.
+  resumeArgs: (agentSessionId) => ["resume", agentSessionId, "-"],
 };
 
 /** Translate one `item.{started,completed}` payload into zero or more RuntimeEvents. */
@@ -134,9 +139,15 @@ export async function* runCodexJson(
 
   const prompt = renderPrompt(request);
   const editArgs = request.options?.autoEdit ? (provider.autoEditArgs ?? []) : [];
-  const resumeArgs =
+  const resumePrefix =
     context.resumeSessionId && provider.resumeArgs ? provider.resumeArgs(context.resumeSessionId) : [];
-  const args = [...(provider.defaultArgs ?? []), ...editArgs, ...resumeArgs];
+  // `codex exec` and `codex exec resume` share --json/--skip-git-repo-check, but `resume` is a
+  // subcommand: `exec resume <id> - <opts>` (the id and the `-` stdin placeholder are positional,
+  // so resumePrefix slots in right after `exec`). --sandbox isn't a `resume` flag, and codex
+  // restores the session's persisted sandbox_policy on resume, so editArgs are omitted there.
+  const args = resumePrefix.length
+    ? ["exec", ...resumePrefix, "--json", "--skip-git-repo-check"]
+    : [...(provider.defaultArgs ?? []), ...editArgs];
 
   let buffer = "";
   let stderr = "";
