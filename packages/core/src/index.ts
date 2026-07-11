@@ -67,7 +67,7 @@ export {
 export { discoverAgents, discoverAgent } from "./discovery.ts";
 export type { DiscoverOptions } from "./discovery.ts";
 
-export { createGenericCliAdapter, runGenericCli, classifyExit, modelInjectionArgs } from "./generic.ts";
+export { createGenericCliAdapter, runGenericCli, classifyExit, modelInjectionArgs, permissionInjectionArgs } from "./generic.ts";
 
 export {
   createStreamJsonAdapter,

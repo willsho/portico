@@ -93,7 +93,7 @@ test("Codex translator maps real codex exec --json events", () => {
   assert.ok(Array.isArray(translateCodexJsonLine("{not json")));
 });
 
-test("codex adapter appends edit args only when autoEdit is set", async () => {
+test("codex adapter injects native write and read-only sandbox modes", async () => {
   // A codex-shaped provider whose args echo back as a Codex NDJSON `content` event,
   // so we can read exactly which flags the adapter assembled.
   const echoProvider: AgentProvider = {
@@ -109,19 +109,20 @@ test("codex adapter appends edit args only when autoEdit is set", async () => {
     protocols: ["json-stream"],
   };
 
-  const argvWith = async (autoEdit: boolean): Promise<string[]> => {
+  const argvWith = async (options: { autoEdit?: boolean; readOnly?: boolean }): Promise<string[]> => {
     const events = await collect(
       runCodexJson(
         echoProvider,
-        { provider: "codex", messages: [{ role: "user", content: "go" }], options: { autoEdit } },
+        { provider: "codex", messages: [{ role: "user", content: "go" }], options },
         entry,
       ),
     );
     return JSON.parse(contentText(events)) as string[];
   };
 
-  assert.deepEqual(await argvWith(false), ["--echo-argv-json"]);
-  assert.deepEqual(await argvWith(true), ["--echo-argv-json", "--sandbox", "workspace-write"]);
+  assert.deepEqual(await argvWith({}), ["--echo-argv-json"]);
+  assert.deepEqual(await argvWith({ autoEdit: true }), ["--echo-argv-json", "--sandbox", "workspace-write"]);
+  assert.deepEqual(await argvWith({ readOnly: true }), ["--echo-argv-json", "--sandbox", "read-only"]);
 });
 
 test("codex adapter captures the thread id and forwards resume args", async () => {
@@ -301,6 +302,8 @@ test("claude / codex / gemini providers declare model injection metadata", () =>
   assert.deepEqual(claudeProvider.modelArgs?.("opus"), ["--model", "opus"]);
   assert.deepEqual(claudeProvider.effortArgs?.("high"), ["--effort", "high"]);
   assert.deepEqual(codexProvider.effortArgs?.("high"), ["-c", "model_reasoning_effort=high"]);
+  assert.deepEqual(claudeProvider.readOnlyArgs, ["--permission-mode", "plan"]);
+  assert.deepEqual(codexProvider.readOnlyArgs, ["--sandbox", "read-only"]);
 });
 
 test("claude adapter parses stream-json into reasoning / tool_call / tool_result", async () => {

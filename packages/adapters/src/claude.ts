@@ -39,6 +39,9 @@ export const claudeProvider: AgentProvider = {
   // auto-approves file edits non-interactively; widen to `bypassPermissions` if the agent
   // also needs Bash. Version-sensitive — overridable per setup.
   autoEditArgs: ["--permission-mode", "acceptEdits"],
+  // Enforced read-only execution for review runs. `plan` denies edits before they happen,
+  // unlike Portico's additional post-run git-status verification.
+  readOnlyArgs: ["--permission-mode", "plan"],
   // Resume a prior conversation. Must run in the same cwd — Claude stores each session's
   // transcript per project directory, so the daemon pins cwd alongside the session id.
   resumeArgs: (agentSessionId) => ["--resume", agentSessionId],

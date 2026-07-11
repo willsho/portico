@@ -25,7 +25,9 @@ yourself, or anything where spinning up a separate agent adds no value.
 
 - Implement delegates run in an **isolated worktree** at `.portico/worktrees/<run_id>` by
   default, branched from the repo's current HEAD unless `--base-ref` is provided. Review
-  runs default to the shared workspace with a read-only permission profile.
+  runs default to the shared workspace with a read-only permission profile. Shared reviews
+  fail closed unless the provider declares native read-only enforcement (Claude/Codex/Cursor);
+  use explicit worktree isolation for other providers.
 - The delegate is a **fresh process with no memory of this conversation**. It receives only
   the task prompt you write — so the task must be **fully self-contained**.
 - **Portico controls testing and apply, not the delegate.** Test commands come from your
@@ -235,11 +237,15 @@ yourself, or anything where spinning up a separate agent adds no value.
   `portico delegate --resume <child_id> --task "<refinement>"`. It re-runs that child in its
   existing worktree, regenerates the diff, re-runs tests, and recomputes the group (for a
   split group it also re-runs the fan-in merge). Needs an adapter that supports session
-  resume (Claude and Codex do) and the worktree still present.
+  resume (Claude and Codex do) and the worktree still present. Portico marks the run active
+  and re-runs `preLaunch`, read-only verification, and sandbox-escape detection; do not try to
+  apply/discard or start another continuation until it finishes (`run_active`).
 - To continue partial work when the adapter has no native session to resume, use
   `portico delegate --continue <run_id> --task "<refinement>"`. It re-runs the target agent in
-  the same existing worktree, appends the new task with a `[continue]` marker, regenerates the
-  diff, re-runs the stored tests/verify checks, and refreshes the report. It starts a fresh
+  the same existing worktree, persists the new direction, and sends the fresh session the
+  original task plus the complete `[resume]`/`[continue]` feedback chain. It regenerates the
+  diff, re-runs the stored tests/verify checks and all launch/isolation gates, and refreshes the
+  report. It starts a fresh
   agent session and never passes `resumeSessionId`, so it works for no-session adapters as
   long as the worktree still exists.
 - To compare approaches, prefer `--mode compare --to <agent-a> --compare-to <agent-b>`.
@@ -295,7 +301,8 @@ A repo can declare **gate hooks** in `.portico/config.json` that run at two "bef
 points and can block a delegation. You don't invoke these — Portico runs them — but you should
 recognize when one fires:
 
-- `preLaunch` runs after the worktree is created, before the agent launches. A non-zero exit
+- `preLaunch` runs after the execution workspace is ready, before every initial, resumed, or
+  continued agent launch. A non-zero exit
   aborts the run before any agent time is spent; it surfaces as a `run_error` with code
   `hook_blocked`.
 - `preApply` runs just before any patch lands (single run, group child, or group merged). A
@@ -383,6 +390,11 @@ gate. Hooks are configured by the repo owner; see `docs/configuration.md` for th
   you can skip the retry and land it directly with user approval:
   `portico apply <run_id> --allow <path>…` (see "Decide apply vs discard" above).
 - `working_tree_dirty` on apply → commit or stash the main tree first, then apply.
+- `run_active` → the run already has an initial/resume/continue attempt in flight. Follow or
+  cancel it; do not apply, discard, integrate, or start another continuation concurrently.
+- `read_only_unsupported` → the selected provider cannot enforce a shared read-only review.
+  Retry with Claude/Codex/Cursor, or use explicit worktree isolation so writes are contained
+  and Portico can fail the run without touching the caller checkout.
 - `hook_blocked` → a repo gate hook ([Lifecycle hooks](#lifecycle-hooks)) refused the action: a
   `preApply` hook blocked the apply, or a `preLaunch` hook stopped the run before the agent. The
   error carries the hook's own message — relay it to the user and fix what the gate flagged; this

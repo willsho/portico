@@ -59,6 +59,7 @@ export const DEFAULT_PROVIDERS: AgentProvider[] = [
     defaultArgs: ["-p", "--output-format", "text", "--trust"],
     promptMode: "argument",
     autoEditArgs: ["--force"],
+    readOnlyArgs: ["--mode", "plan"],
   },
   {
     id: "openclaw",

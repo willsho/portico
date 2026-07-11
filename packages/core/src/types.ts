@@ -92,6 +92,13 @@ export interface AgentProvider {
    */
   autoEditArgs?: string[];
   /**
+   * Extra arguments that enforce a provider-native read-only mode. When a request sets
+   * `options.readOnly`, engines fail closed with `read_only_unsupported` unless this is
+   * declared. This is intentionally separate from merely withholding `autoEditArgs`:
+   * absence of an auto-edit grant is not a read-only guarantee.
+   */
+  readOnlyArgs?: string[];
+  /**
    * Build CLI args that resume a prior agent session, if the provider supports it.
    * Providers without this can't be resumed (the engine ignores `resumeSessionId`).
    */
@@ -147,6 +154,8 @@ export interface ChatRequestOptions {
    * Defaults to off so plain chat never gains write access; delegation runs set it.
    */
   autoEdit?: boolean;
+  /** Require provider-native read-only enforcement. Fails closed when unsupported. */
+  readOnly?: boolean;
 }
 
 export interface ChatRequest {

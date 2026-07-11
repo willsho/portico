@@ -130,6 +130,7 @@ interface ChatRequest {
     maxContextChars?: number;
     maxOutputChars?: number;
     autoEdit?: boolean;
+    readOnly?: boolean; // require provider-native enforcement; fails with read_only_unsupported
   };
   sessionId?: string;
 }
@@ -240,6 +241,7 @@ interface DelegateRequest {
   timeoutMs?: number;
   expectNoChanges?: boolean;       // no-change is an acceptable outcome (suppresses the no-change warning)
   expectedChangePaths?: string[];  // paths expected to change; drives the Coverage section + gap warning
+  continuationHistory?: Array<{ kind: "resume" | "continue"; instruction: string; at: string }>;
   depth?: number;
 }
 
@@ -335,6 +337,11 @@ result):
 ```json
 {"type":"run_error","runId":"run_...","error":"Run cancelled by caller.","code":"cancelled","status":"cancelled","reportPath":"...","resultPath":"...","verdict":{"status":"cancelled","readiness":"not_ready","changedFiles":["delegated.txt"],"tests":{"total":0,"passed":0,"failed":0},"verify":{"total":0,"passed":0,"failed":0},"sandboxEscaped":false,"topRisks":["warning: Agent was cancelled but left 1 uncommitted file(s) in the worktree (partial work — review or resume)."]}}
 ```
+
+Resume/continue errors use the same complete terminal shape. `run_active` means another
+attempt is already running (apply/discard/integrate are also rejected while active);
+`read_only_unsupported` means a shared review's provider has no declared native read-only
+mode—retry with a supported provider or explicit worktree isolation.
 
 For fan-out groups, the fan-in phase emits its own events on the group id after the
 children drain and before the group's `run_done` (`runId` is the group id):
@@ -604,7 +611,8 @@ curl -s -X POST "http://127.0.0.1:8787/runs/<run_id>/cancel?repo=$(pwd)"
 ## `POST /runs/:id/resume?repo=<path>`
 
 Re-runs a child run in its existing worktree with a new task. Requires the child to have
-a stored `agentSessionId` and the worktree to still exist.
+a stored `agentSessionId` and the worktree to still exist. The run becomes active atomically;
+another resume/continue and apply/discard/integrate fail with `run_active` until it finishes.
 
 ```bash
 curl -N "http://127.0.0.1:8787/runs/<child_id>/resume?repo=$(pwd)" \
@@ -614,14 +622,16 @@ curl -N "http://127.0.0.1:8787/runs/<child_id>/resume?repo=$(pwd)" \
 
 Streams `DelegationEvent` NDJSON. Regenerates the diff, re-runs tests, refreshes
 `report.md` / `result.json`, and recomputes the parent group's status. For a split group it
-also re-runs the fan-in merge, so narrowing a child can clear a prior `conflict`.
+also re-runs the fan-in merge, so narrowing a child can clear a prior `conflict`. It re-runs
+`preLaunch`, read-only verification, and sandbox-escape detection, and appends a `resume`
+record to `run.attempts`.
 
 ## `POST /runs/:id/continue?repo=<path>`
 
 Re-runs a run in its existing worktree with a fresh agent session. Unlike `resume`, this does
 not require a stored `agentSessionId` and does not pass a native resume id to the adapter; the
-continuation comes from the partial files already in the worktree plus the new `[continue]`
-task text. The worktree must still exist.
+continuation comes from the partial files already in the worktree plus the original task and
+the complete persisted continuation history. The worktree must still exist.
 
 ```bash
 curl -N "http://127.0.0.1:8787/runs/<run_id>/continue?repo=$(pwd)" \
@@ -630,7 +640,8 @@ curl -N "http://127.0.0.1:8787/runs/<run_id>/continue?repo=$(pwd)" \
 ```
 
 Streams `DelegationEvent` NDJSON. Regenerates the diff, re-runs the run's stored test/verify
-commands, and refreshes `report.md` / `result.json`.
+commands, re-runs all launch/isolation gates, appends a `continue` record to `run.attempts`,
+and refreshes `report.md` / `result.json`.
 
 ## `POST /cleanup?repo=<path>`
 
