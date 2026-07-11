@@ -46,7 +46,7 @@ test("summaryLine counts decision-needed and active runs", () => {
     mk({ status: "ready" }),
     mk({ status: "ready" }),
     mk({ status: "conflict" }),
-    mk({ status: "running" }),
+    mk({ status: "running", active: true }),
     mk({ status: "failed" }),
   ];
   assert.equal(summaryLine(runs), "2 ready · 1 conflict · 1 active · 1 failed");
@@ -70,6 +70,18 @@ test("buildRows orders decide → active → done and nests children", () => {
   assert.equal(rows[0]?.bucket, "decide");
   assert.equal(rows[1]?.isChild, true);
   assert.equal(rows[3]?.bucket, "active");
+});
+
+test("buildRows sorts each bucket by the latest parent or child event", () => {
+  const quiet = mk({ id: "quiet", status: "running", active: true, updatedAt: "2026-06-20T00:10:00.000Z" });
+  const busyGroup = mk({
+    id: "busy",
+    status: "running",
+    role: "group",
+    updatedAt: "2026-06-20T00:00:00.000Z",
+    children: [mk({ id: "child", status: "running", lastEventAt: "2026-06-20T00:20:00.000Z" })],
+  });
+  assert.deepEqual(buildRows([quiet, busyGroup]).rows.map((row) => row.run.id), ["busy", "child", "quiet"]);
 });
 
 test("buildRows folds surplus done runs but always keeps failures", () => {
@@ -109,11 +121,49 @@ test("renderPlain is ANSI-free and shows names, groups, and folding", () => {
 });
 
 test("renderFrame highlights the selected row and includes the summary", () => {
-  const runs = [mk({ id: "r1", name: "alpha", status: "ready" }), mk({ id: "r2", name: "beta", status: "running" })];
+  const runs = [
+    mk({ id: "r1", name: "alpha", status: "ready" }),
+    mk({ id: "r2", name: "beta", status: "running", active: true }),
+  ];
   const frame = renderFrame(runs, "r2");
   assert.match(frame, /1 ready · 1 active/);
   assert.match(frame, /alpha/);
   assert.match(frame, /beta/);
+});
+
+test("renderFrame keeps the selection visible inside a terminal-sized viewport", () => {
+  const runs = Array.from({ length: 20 }, (_, index) =>
+    mk({ id: `r${index}`, name: `run-${index}`, status: "running", active: true }),
+  );
+  const frame = renderFrame(runs, "r12", { rows: 10, columns: 70 });
+  assert.ok(frame.split("\n").length <= 10);
+  assert.match(frame, /run-12/);
+  assert.match(frame, /rows above/);
+  assert.match(frame, /rows below/);
+});
+
+test("renderFrame truncates CJK and joined emoji at grapheme boundaries", () => {
+  const family = "👨‍👩‍👧‍👦";
+  const frame = renderFrame(
+    [mk({ id: "wide", name: `${family}中文abcdefgh`, status: "ready" })],
+    "wide",
+    { rows: 8, columns: 40 },
+  );
+  assert.match(frame, new RegExp(family));
+  assert.doesNotMatch(frame, /\u200d…/);
+});
+
+test("renderPlain distinguishes an in-flight status with no live controller", () => {
+  const run = mk({
+    status: "running",
+    active: false,
+    lastEventAt: "2026-06-20T00:00:20.000Z",
+    startedAt: "2026-06-20T00:00:00.000Z",
+  });
+  const text = renderPlain([run], Date.parse("2026-06-20T00:00:30.000Z"));
+  assert.match(text, /1 inactive/);
+  assert.match(text, /process inactive · last event 10s ago/);
+  assert.match(text, /\t30s$/m);
 });
 
 test("normalizeRun lifts transient _active/_children fields", () => {

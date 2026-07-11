@@ -319,22 +319,27 @@ Delegation controls in the MVP:
   reachable — no prior `portico start` needed. Loopback only — LAN/remote daemons are never
   auto-started, so a non-loopback `--url`/`PORTICO_URL` still fails fast. Pass
   `--no-auto-start` to fail fast on loopback too.
-- `runs --status <s1,s2>` and `runs --since <dur>` filter the listing server-side; runs with a
-  live agent are tagged `[active]`, and group rows show `children <ready>/<total> ready`. `status`
-  also reports live progress (phase, whether an agent is still running, and the last recorded event).
+- `runs --status <s1,s2>` and `runs --since <dur>` filter the listing server-side; folded filters
+  keep a complete group whenever its parent or a child matches, so sibling context and
+  `children <ready>/<total> ready` stay accurate. Runs with a live agent are tagged `[active]`.
+  `status` also reports live progress (phase, whether an agent is still running, and the last event).
 - `watch` (or `runs --watch`) is a live status board: it polls the runs list on an interval and
   groups runs by state — decision-needed (`ready`/`partial`/`conflict`) on top, then working, then
   done (older finished runs fold into a `… N more` row; failures stay visible). Select a row and
   press a key to act on it inline (`a` apply, `d` discard, `c` cancel, `f` follow, `r` review,
   `i` integrate, `enter` status); `apply` first shows a one-line guard check and asks to confirm.
-  Active rows flag `idle <ago>` (time since the last event); the rightmost column is the run's
-  duration — elapsed so far while in flight, the final `startedAt → completedAt` span once done.
+  Active rows flag `idle <ago>` (time since the last event); an in-flight status whose controller is
+  gone is marked `inactive` instead of looking live. The rightmost column is the run's duration —
+  elapsed so far while in flight, the final `startedAt → completedAt` span once done.
   Finish time is preserved across apply/discard, so the duration reflects the run, not the wait.
   `--needs-review` / `--to <agent>` / `--status` / `--since` filter the board. With no TTY (or
   `--once` / `--json`) it prints a single snapshot instead, so it stays scriptable. The board is a
   hand-written ANSI TUI with no extra dependencies; in interactive terminals it uses the alternate
-  screen and skips unchanged redraws so refreshes do not fill scrollback. It delegates every action
-  to the existing commands — it never relaxes a gate (`apply` still requires a clean tracked tree).
+  screen, keeps the selected row in a terminal-sized viewport, adapts columns (including CJK/emoji
+  display width), and skips unchanged redraws. Polls are serialized, `Ctrl+C` safely leaves a followed
+  log and restores the terminal, and `--interval` accepts integer values from 250 to 2147483647 ms.
+  Every action still delegates to the existing commands and never relaxes a gate (`apply` still
+  requires a clean tracked tree; child runs must be applied through their group).
 - `cleanup` reclaims finished runs: by default it removes only the worktree and keeps
   artifacts (`report.md` / `diff.patch` / `events.ndjson`); `--purge` also deletes artifacts.
   It targets failed + cancelled runs by default (`--status` to override, `--older-than <dur>`
