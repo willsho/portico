@@ -28,4 +28,8 @@ test("the skill teaches the orchestration essentials", () => {
   assert.match(skill, /without the user's explicit go-ahead/i);
   // Nested delegation is forbidden.
   assert.match(skill, /nested delegation/i);
+  // Continuations are serialized and shared reviews fail closed without native enforcement.
+  assert.match(skill, /run_active/);
+  assert.match(skill, /read_only_unsupported/);
+  assert.match(skill, /complete.*feedback chain/i);
 });

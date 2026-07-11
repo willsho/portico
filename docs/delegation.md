@@ -294,7 +294,8 @@ portico delegate --resume <child_id> --task "the test is failing because of X"
 This re-runs the child in its existing worktree, capturing a new diff, re-running tests,
 and recomputing the parent group's status. Only works when the target adapter supports
 native session resume (Claude does; generic-CLI adapters may not) and the worktree still
-exists.
+exists. The native session receives only the new direction because it already owns the prior
+transcript.
 
 If the worktree exists but the run has no native agent session to resume, use `--continue`
 instead:
@@ -303,9 +304,15 @@ instead:
 portico delegate --continue <run_id> --task "keep the partial work, then refine X"
 ```
 
-Continue re-runs the target agent in the same worktree with a fresh agent session. It appends
-the new task with a `[continue]` marker, regenerates the diff, re-runs the stored test/verify
-commands, and refreshes the report without requiring or passing `agentSessionId`.
+Continue re-runs the target agent in the same worktree with a fresh agent session. Portico
+persists each direction in `task.json`; every fresh continue receives the original task plus
+the complete `[resume]`/`[continue]` feedback chain. It regenerates the diff, re-runs the stored
+test/verify commands, and refreshes the report without requiring or passing `agentSessionId`.
+
+Resume and continue are full execution attempts, not shortcuts around the lifecycle. They
+atomically mark the run active, re-run `preLaunch`, read-only verification, and sandbox-escape
+detection, then record their own timing/status under `run.attempts`. Apply, discard, integrate,
+and another continuation reject an active run with `run_active`.
 
 ## Task Split and Fan-in
 
@@ -408,13 +415,13 @@ Each run writes artifacts under `.portico/runs/<run_id>/`:
 
 | Artifact | Meaning |
 | --- | --- |
-| `task.json` | Original request plus normalized execution settings |
+| `task.json` | Original request, normalized execution settings, and persisted continuation history |
 | `events.ndjson` | Portico delegation event stream |
 | `agent.ndjson` | Target agent runtime events |
 | `diff.patch` | Patch for implementation runs; empty for read-only review runs |
 | `test.log` | Output from configured test commands |
-| `report.md` | Human-readable summary, Portico observations, warnings, telemetry, and next actions |
-| `result.json` | Stable machine-readable result with changed files, `reviewDecision`, `coverage`, warnings, and telemetry |
+| `report.md` | Human-readable summary, attempt history, Portico observations, warnings, telemetry, and next actions |
+| `result.json` | Stable machine-readable result with attempts, changed files, `reviewDecision`, `coverage`, warnings, and telemetry |
 | `conflicts.json` | Split groups only, on a merge conflict: the conflict `kind` (`overlap`/`apply_failure`), `failingChild`, `git apply` `reason`, base refs, and the conflicting files |
 
 For split groups, `diff.patch` holds the **merged** patch (present only when the merge is
@@ -575,7 +582,8 @@ A repo can declare **gate hooks** in `.portico/config.json` that run at a delega
 "before-action" points and can block it — generalizing Portico's built-in apply guards into a
 policy hook you control:
 
-- `preLaunch` runs (in the worktree) after isolation is set up but before the agent launches; a
+- `preLaunch` runs (in the execution workspace) after isolation is set up but before every
+  initial, resumed, or continued agent launch; a
   non-zero exit aborts the run before any agent time is spent. Use it for preconditions —
   fixtures, dependency install, a clean-state check.
 - `preApply` runs (in the repo) just before any patch lands, for every apply shape; a non-zero

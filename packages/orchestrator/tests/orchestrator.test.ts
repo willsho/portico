@@ -10,7 +10,7 @@ import { installBuiltinAdapters } from "@portico/adapters";
 import { createDelegationOrchestrator } from "../src/index.ts";
 import { computeIdleWindowMs } from "../src/orchestrator.ts";
 import type { AgentEntry, AgentProvider } from "@portico/core";
-import type { DelegationEvent, Run } from "../src/index.ts";
+import type { DelegateRequest, DelegationEvent, Run } from "../src/index.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const EDIT_AGENT = join(here, "../../../test/fixtures/edit-agent.mjs");
@@ -129,6 +129,26 @@ test("review mode runs read-only in the shared workspace and cannot be applied",
     assert.equal(details.run.permissionProfile, "read-only");
     assert.deepEqual(details.result?.changedFiles, []);
     await assert.rejects(() => orchestrator.apply(repo, runId), /only implement runs can be applied/);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("shared review fails closed when the provider cannot enforce read-only mode", async () => {
+  installBuiltinAdapters();
+  const repo = await createRepo();
+  const orchestrator = createDelegationOrchestrator();
+  const events: DelegationEvent[] = [];
+
+  try {
+    for await (const event of orchestrator.delegate(
+      { to: "gemini", repo, task: "review the repo", mode: "review" },
+      { findEntry: () => agentEntry("gemini", JUDGE_AGENT) },
+    )) events.push(event);
+    const error = events.at(-1);
+    assert.equal(error?.type, "run_error");
+    assert.equal(error?.type === "run_error" ? error.code : "", "read_only_unsupported");
+    assert.equal(existsSync(join(repo, "delegated.txt")), false);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }
@@ -428,7 +448,10 @@ test("compare mode runs candidates in parallel", async () => {
   const traceFile = join(traceDir, "trace.log");
   const orchestrator = createDelegationOrchestrator();
   process.env.PORTICO_TRACE_FILE = traceFile;
-  process.env.PORTICO_AGENT_DELAY_MS = "300";
+  // Worktree creation is intentionally serialized and can take several hundred milliseconds
+  // on loaded CI hosts. Keep each fake agent alive long enough to test agent-process overlap,
+  // rather than accidentally measuring git worktree setup latency.
+  process.env.PORTICO_AGENT_DELAY_MS = "1500";
 
   try {
     const events: DelegationEvent[] = [];
@@ -593,6 +616,7 @@ try {
 const phase = prompt.includes("[continue]") ? "continue" : "initial";
 await writeFile(join(process.cwd(), "delegated.txt"), previous + phase + "\\n");
 await writeFile(join(process.cwd(), "agent-args.json"), JSON.stringify(process.argv.slice(2)));
+await writeFile(join(process.cwd(), "agent-prompt.txt"), prompt);
 process.stdout.write("ran " + phase + "\\n");
 `);
   await chmod(agentPath, 0o755);
@@ -1308,6 +1332,188 @@ test("continue re-runs a no-session run in its existing worktree", async () => {
 
     const argv = JSON.parse(await readFile(join(continued.run.worktreePath, "agent-args.json"), "utf8")) as string[];
     assert.equal(argv.includes("--resume"), false);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("continue reserves the run, exposes an active status, and blocks conflicting actions", async () => {
+  installBuiltinAdapters();
+  const repo = await createRepo();
+  const orchestrator = createDelegationOrchestrator();
+  const entry = agentEntry("codex", EDIT_AGENT);
+
+  try {
+    const initial: DelegationEvent[] = [];
+    for await (const event of orchestrator.delegate(
+      { to: "codex", repo, task: "create delegated file" },
+      { findEntry: () => entry },
+    )) initial.push(event);
+    const runId = groupIdOf(initial);
+
+    process.env.PORTICO_AGENT_DELAY_MS = "800";
+    const ongoingEvents: DelegationEvent[] = [];
+    const ongoing = (async () => {
+      for await (const event of orchestrator.continueRun(
+        repo, runId, "take a slow second pass",
+        { findEntry: () => entry },
+      )) ongoingEvents.push(event);
+    })();
+
+    let active = await orchestrator.getRun(repo, runId);
+    for (let i = 0; i < 40 && active.run.status !== "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active = await orchestrator.getRun(repo, runId);
+    }
+    assert.equal(active.progress?.active, true);
+    assert.equal(active.run.status, "running");
+    assert.ok(active.run.activeAttemptId);
+
+    const duplicate: DelegationEvent[] = [];
+    for await (const event of orchestrator.continueRun(
+      repo, runId, "race the active attempt",
+      { findEntry: () => entry },
+    )) duplicate.push(event);
+    const duplicateError = duplicate.at(-1);
+    assert.equal(duplicateError?.type === "run_error" ? duplicateError.code : "", "run_active");
+    await assert.rejects(() => orchestrator.apply(repo, runId), /active and cannot be applied/);
+    await assert.rejects(() => orchestrator.discard(repo, runId), /active and cannot be discarded/);
+
+    await ongoing;
+    assert.equal(ongoingEvents.at(-1)?.type, "run_done");
+    const finished = await orchestrator.getRun(repo, runId);
+    assert.equal(finished.run.status, "ready");
+    assert.equal(finished.run.activeAttemptId, undefined);
+  } finally {
+    delete process.env.PORTICO_AGENT_DELAY_MS;
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("continue detects writes back to the caller checkout", async () => {
+  installBuiltinAdapters();
+  const repo = await createRepo();
+  const orchestrator = createDelegationOrchestrator();
+
+  try {
+    const initial: DelegationEvent[] = [];
+    for await (const event of orchestrator.delegate(
+      { to: "codex", repo, task: "create delegated file" },
+      { findEntry: () => agentEntry("codex", EDIT_AGENT) },
+    )) initial.push(event);
+    const runId = groupIdOf(initial);
+
+    const continued: DelegationEvent[] = [];
+    for await (const event of orchestrator.continueRun(
+      repo, runId, `escape on the second pass. MAIN_REPO:${repo}`,
+      { findEntry: () => agentEntry("codex", ESCAPE_AGENT) },
+    )) continued.push(event);
+
+    assert.ok(continued.some((event) => event.type === "sandbox_escape_detected"));
+    const done = continued.at(-1);
+    assert.equal(done?.type === "run_done" ? done.status : "", "failed");
+    const details = await orchestrator.getRun(repo, runId);
+    assert.equal(details.result?.sandboxEscaped, true);
+    assert.ok(details.result?.outOfTreeChanges?.some((change) => change.path === "escaped.txt"));
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("continue of a review run fails if the agent changes the shared workspace", async () => {
+  installBuiltinAdapters();
+  const repo = await createRepo();
+  const orchestrator = createDelegationOrchestrator();
+
+  try {
+    const initial: DelegationEvent[] = [];
+    for await (const event of orchestrator.delegate(
+      { to: "codex", repo, task: "review only", mode: "review" },
+      { findEntry: () => agentEntry("codex", FAKE_AGENT) },
+    )) initial.push(event);
+    const runId = groupIdOf(initial);
+
+    const continued: DelegationEvent[] = [];
+    for await (const event of orchestrator.continueRun(
+      repo, runId, "review again without edits",
+      { findEntry: () => agentEntry("codex", EDIT_AGENT) },
+    )) continued.push(event);
+
+    const error = continued.at(-1);
+    assert.equal(error?.type, "run_error");
+    assert.equal(error?.type === "run_error" ? error.code : "", "read_only_modified");
+    assert.equal(error?.type === "run_error" ? error.status : "", "failed");
+    assert.ok(error?.type === "run_error" && error.verdict);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("continue re-runs preLaunch hooks and returns a complete terminal error", async () => {
+  installBuiltinAdapters();
+  const repo = await createRepo();
+  const orchestrator = createDelegationOrchestrator();
+  const entry = agentEntry("codex", EDIT_AGENT);
+
+  try {
+    const initial: DelegationEvent[] = [];
+    for await (const event of orchestrator.delegate(
+      { to: "codex", repo, task: "create delegated file" },
+      { findEntry: () => entry },
+    )) initial.push(event);
+    const runId = groupIdOf(initial);
+    await writeFile(join(repo, ".portico", "config.json"), JSON.stringify({ hooks: { preLaunch: [{ command: "exit 1" }] } }));
+
+    const continued: DelegationEvent[] = [];
+    for await (const event of orchestrator.continueRun(
+      repo, runId, "try another pass",
+      { findEntry: () => entry },
+    )) continued.push(event);
+
+    assert.equal(continued.some((event) => event.type === "agent_start"), false);
+    const error = continued.at(-1);
+    assert.equal(error?.type === "run_error" ? error.code : "", "hook_blocked");
+    assert.ok(error?.type === "run_error" && error.reportPath && error.resultPath && error.verdict);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("fresh-session continues persist the full feedback chain and per-attempt timing", async () => {
+  installBuiltinAdapters();
+  const repo = await createRepo();
+  const orchestrator = createDelegationOrchestrator();
+
+  try {
+    const agentPath = await createContinueAgent(repo);
+    const entry = agentEntry("codex", agentPath);
+    const initial: DelegationEvent[] = [];
+    for await (const event of orchestrator.delegate(
+      { to: "codex", repo, task: "create initial delegated file" },
+      { findEntry: () => entry },
+    )) initial.push(event);
+    const runId = groupIdOf(initial);
+
+    for (const instruction of ["first refinement", "second refinement"]) {
+      for await (const _event of orchestrator.continueRun(
+        repo, runId, instruction,
+        { findEntry: () => entry },
+      )) {
+        // drain
+      }
+    }
+
+    const details = await orchestrator.getRun(repo, runId);
+    assert.deepEqual(details.run.attempts?.map((attempt) => attempt.kind), ["initial", "continue", "continue"]);
+    assert.ok(details.run.attempts?.every((attempt) => attempt.completedAt));
+    assert.equal(details.run.startedAt, details.run.attempts?.at(-1)?.startedAt);
+    assert.equal(details.run.completedAt, details.run.attempts?.at(-1)?.completedAt);
+
+    const stored = JSON.parse(await readFile(details.artifacts.taskPath, "utf8")) as DelegateRequest;
+    assert.deepEqual(stored.continuationHistory?.map((entry) => entry.instruction), ["first refinement", "second refinement"]);
+    const prompt = await readFile(join(details.run.worktreePath, "agent-prompt.txt"), "utf8");
+    assert.match(prompt, /\[continue\] first refinement/);
+    assert.match(prompt, /\[continue\] second refinement/);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }

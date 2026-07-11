@@ -33,6 +33,16 @@ export function modelInjectionArgs(
   return args;
 }
 
+/** Native permission arguments for one request. Read-only wins and fails closed when the
+ * provider cannot enforce it; merely omitting auto-edit flags is not a safety boundary. */
+export function permissionInjectionArgs(
+  provider: AgentProvider,
+  options: ChatRequest["options"],
+): string[] | undefined {
+  if (options?.readOnly) return provider.readOnlyArgs?.length ? [...provider.readOnlyArgs] : undefined;
+  return options?.autoEdit ? [...(provider.autoEditArgs ?? [])] : [];
+}
+
 /** Wrap a provider's static metadata into a generic-cli AgentAdapter. */
 export function createGenericCliAdapter(provider: AgentProvider): AgentAdapter {
   return {
@@ -65,7 +75,15 @@ export async function* runGenericCli(
   }
 
   const prompt = renderPrompt(request);
-  const editArgs = request.options?.autoEdit ? (provider.autoEditArgs ?? []) : [];
+  const permissionArgs = permissionInjectionArgs(provider, request.options);
+  if (permissionArgs === undefined) {
+    yield {
+      type: "error",
+      error: `${provider.displayName} does not declare a provider-native read-only mode.`,
+      code: "read_only_unsupported",
+    };
+    return;
+  }
   const promptMode = provider.promptMode ?? "stdin";
 
   if (promptMode === "argument" && Buffer.byteLength(prompt, "utf8") > MAX_ARG_PROMPT_BYTES) {
@@ -77,7 +95,7 @@ export async function* runGenericCli(
     return;
   }
 
-  const args = [...(provider.defaultArgs ?? []), ...editArgs, ...modelInjectionArgs(provider, request.options)];
+  const args = [...(provider.defaultArgs ?? []), ...permissionArgs, ...modelInjectionArgs(provider, request.options)];
   if (promptMode === "argument") args.push(prompt);
 
   let full = "";

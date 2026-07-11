@@ -131,7 +131,7 @@ editing:
 | Profile | Meaning |
 | --- | --- |
 | `default` | Do not request provider-specific auto-edit flags |
-| `read-only` | Treat the run as read-only; review mode requires this |
+| `read-only` | Require read-only behavior; review mode requires this |
 | `auto-edit` | Request provider-specific edit permissions, such as Codex `--full-auto` or Claude `acceptEdits` |
 
 Defaults:
@@ -143,15 +143,23 @@ Defaults:
 | `review` | `read-only` |
 | `compare` candidates | `auto-edit` |
 
-Read-only shared runs snapshot `git status --porcelain` before and after the agent runs.
-If the agent changes the shared working tree, the run fails with `read_only_modified`.
+Read-only shared runs require provider-native enforcement before launch. Claude uses plan
+permission mode, Codex uses its read-only sandbox, and Cursor uses plan mode. If an adapter
+does not declare an enforceable native mode, a shared review fails closed with
+`read_only_unsupported`; merely withholding auto-edit flags is not considered a guarantee.
+
+Portico also snapshots `git status --porcelain` before and after every review attempt. If an
+agent still changes its execution workspace, the run fails with `read_only_modified`. Internal
+fan-in judges run in isolated worktrees, so providers without native read-only support remain
+contained and their run fails if they write there.
 
 ## Sandbox Escape Detection
 
 Worktree isolation is a review and attribution boundary, not an OS-level filesystem
 sandbox. Some provider CLIs may ignore their process cwd or resolve paths back to the
 caller checkout. Portico detects observed writes to the main checkout by comparing git
-status snapshots before and after the agent run.
+status snapshots before and after every initial, resumed, or continued agent attempt, including
+attempts that end in an error.
 
 When out-of-tree changes are detected:
 

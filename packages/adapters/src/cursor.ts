@@ -18,6 +18,7 @@ export const cursorProvider: AgentProvider = {
   promptMode: "argument",
   // Granted only on `options.autoEdit` (delegation in a throwaway worktree).
   autoEditArgs: ["--force"],
+  readOnlyArgs: ["--mode", "plan"],
   // `cursor-agent --model <id>`; the live catalog comes from `--list-models`, whose output is
   // a header line, a blank line, then `<id> - <label>` rows. No static catalog — the probe is it.
   modelArgs: (model) => ["--model", model],

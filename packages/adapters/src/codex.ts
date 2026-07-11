@@ -35,6 +35,7 @@ export const codexProvider: AgentProvider = {
   // was deprecated in favor of an explicit sandbox policy; `workspace-write` lets the agent
   // edit files in its cwd without approval prompts. Version-sensitive — overridable per setup.
   autoEditArgs: ["--sandbox", "workspace-write"],
+  readOnlyArgs: ["--sandbox", "read-only"],
   // `codex exec --model <id>` and reasoning effort via a config override (verified against
   // `codex exec --help`). No static catalog: Codex's model ids aren't authoritatively
   // known here, so we pass any value through rather than risk false-rejecting a valid one.
@@ -138,7 +139,19 @@ export async function* runCodexJson(
   }
 
   const prompt = renderPrompt(request);
-  const editArgs = request.options?.autoEdit ? (provider.autoEditArgs ?? []) : [];
+  const permissionArgs = request.options?.readOnly
+    ? provider.readOnlyArgs
+    : request.options?.autoEdit
+      ? (provider.autoEditArgs ?? [])
+      : [];
+  if (request.options?.readOnly && !permissionArgs?.length) {
+    yield {
+      type: "error",
+      error: `${provider.displayName} does not declare a provider-native read-only mode.`,
+      code: "read_only_unsupported",
+    };
+    return;
+  }
   const resumePrefix =
     context.resumeSessionId && provider.resumeArgs ? provider.resumeArgs(context.resumeSessionId) : [];
   // `codex exec` and `codex exec resume` share --json/--skip-git-repo-check, but `resume` is a
@@ -147,7 +160,7 @@ export async function* runCodexJson(
   // restores the session's persisted sandbox_policy on resume, so editArgs are omitted there.
   const args = resumePrefix.length
     ? ["exec", ...resumePrefix, "--json", "--skip-git-repo-check"]
-    : [...(provider.defaultArgs ?? []), ...editArgs];
+    : [...(provider.defaultArgs ?? []), ...(permissionArgs ?? [])];
 
   let buffer = "";
   let stderr = "";

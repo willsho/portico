@@ -29,6 +29,7 @@ import type {
   RunResult,
   RunRole,
   RunStatus,
+  RunAttempt,
   TestResult,
   WorkspaceIsolation,
   WorkspaceIsolationMode,
@@ -211,6 +212,9 @@ export function createDelegationOrchestrator(options: OrchestratorOptions = {}):
 
     async apply(repo, id, opts) {
       const repoPath = await resolveRepo(repo);
+      if (activeControllers.has(id)) {
+        throw new DelegationError("run_active", `Run ${id} is active and cannot be applied.`);
+      }
       const details = await readRunDetails(repoPath, id);
       const role = details.run.role ?? "single";
 
@@ -226,10 +230,10 @@ export function createDelegationOrchestrator(options: OrchestratorOptions = {}):
 
       if (role === "group") {
         if (opts?.all) {
-          return applyGroupMerged(repoPath, id);
+          return applyGroupMerged(repoPath, id, deps);
         }
         if (opts?.child) {
-          return applyChild(repoPath, id, opts.child, opts.allow);
+          return applyChild(repoPath, id, opts.child, opts.allow, deps);
         }
         if (details.run.mode === "split") {
           throw new DelegationError(
@@ -292,6 +296,9 @@ export function createDelegationOrchestrator(options: OrchestratorOptions = {}):
       const repoPath = await resolveRepo(repo);
       const details = await readRunDetails(repoPath, id);
       const role = details.run.role ?? "single";
+      if (isRunActive(details.run, activeControllers)) {
+        throw new DelegationError("run_active", `Run ${id} is active and cannot be discarded.`);
+      }
 
       if (role === "group" && details.run.childRunIds?.length) {
         for (const childId of details.run.childRunIds) {
@@ -319,22 +326,40 @@ export function createDelegationOrchestrator(options: OrchestratorOptions = {}):
     },
 
     async *resumeChild(repo, id, task, ctx) {
+      if (activeControllers.has(id)) {
+        yield { type: "run_error", runId: id, error: `Run ${id} is already active.`, code: "run_active" };
+        return;
+      }
+      const controller = new AbortController();
+      activeControllers.set(id, controller);
       try {
-        yield* resumeChildDelegation(await resolveRepo(repo), id, task, ctx, deps);
+        yield* resumeChildDelegation(await resolveRepo(repo), id, task, ctx, deps, controller);
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         const code = err instanceof DelegationError ? err.code : "internal";
-        yield { type: "run_error", error, code };
+        yield { type: "run_error", runId: id, error, code };
+      } finally {
+        controller.abort();
+        if (activeControllers.get(id) === controller) activeControllers.delete(id);
       }
     },
 
     async *continueRun(repo, id, task, ctx) {
+      if (activeControllers.has(id)) {
+        yield { type: "run_error", runId: id, error: `Run ${id} is already active.`, code: "run_active" };
+        return;
+      }
+      const controller = new AbortController();
+      activeControllers.set(id, controller);
       try {
-        yield* continueRunDelegation(await resolveRepo(repo), id, task, ctx, deps);
+        yield* continueRunDelegation(await resolveRepo(repo), id, task, ctx, deps, controller);
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         const code = err instanceof DelegationError ? err.code : "internal";
-        yield { type: "run_error", error, code };
+        yield { type: "run_error", runId: id, error, code };
+      } finally {
+        controller.abort();
+        if (activeControllers.get(id) === controller) activeControllers.delete(id);
       }
     },
   };
@@ -1013,6 +1038,9 @@ async function readyChildrenInOrder(repoPath: string, groupId: string): Promise<
  */
 async function integrateGroup(repoPath: string, groupId: string, deps: DelegationDeps): Promise<IntegrateResult> {
   const details = await readRunDetails(repoPath, groupId);
+  if (isRunActive(details.run, deps.activeControllers)) {
+    throw new DelegationError("run_active", `Group ${groupId} has active work and cannot be integrated.`);
+  }
   if ((details.run.role ?? "single") !== "group") {
     throw new DelegationError("not_a_group", `Run ${groupId} is not a group run; nothing to integrate.`);
   }
@@ -1118,7 +1146,10 @@ async function* runJudgeChild(
     children: undefined,
     fanIn: undefined,
     mode: "review",
-    isolation: "shared",
+    // Judges only need the prompt (candidate diffs are embedded). A worktree keeps providers
+    // without a native read-only mode away from the caller checkout; post-run status checking
+    // still fails the judge if it writes inside that worktree.
+    isolation: "worktree",
     permissionProfile: "read-only",
     task: prompt,
     testCommands: [],
@@ -1305,13 +1336,22 @@ async function gatePreApply(repoPath: string, details: RunDetails): Promise<void
   if (gate.blocked) throw new DelegationError("hook_blocked", gate.reason ?? "preApply hook blocked the apply.");
 }
 
-async function applyChild(repoPath: string, groupId: string, childId: string, allow?: string[]): Promise<RunDetails> {
+async function applyChild(
+  repoPath: string,
+  groupId: string,
+  childId: string,
+  allow: string[] | undefined,
+  deps: DelegationDeps,
+): Promise<RunDetails> {
   const group = await readRunDetails(repoPath, groupId);
   if (!group.run.childRunIds?.includes(childId)) {
     throw new DelegationError("child_not_in_group", `Child run ${childId} does not belong to group ${groupId}.`);
   }
 
   const child = await readRunDetails(repoPath, childId);
+  if (isRunActive(child.run, deps.activeControllers)) {
+    throw new DelegationError("run_active", `Child run ${childId} is active and cannot be applied.`);
+  }
   let pathPolicyOverride: string[] | undefined;
   if (child.run.status !== "ready") {
     const override = allow?.length ? resolvePathPolicyOverride(child.result, allow) : undefined;
@@ -1353,8 +1393,11 @@ async function applyChild(repoPath: string, groupId: string, childId: string, al
 /** Apply a group's merged patch (apply-all): lands every ready child's contribution.
  *  Works for split groups (auto-merged at fan-in) and any group merged on demand via
  *  `portico integrate`. Compare groups are rejected — pick one candidate with --child. */
-async function applyGroupMerged(repoPath: string, groupId: string): Promise<RunDetails> {
+async function applyGroupMerged(repoPath: string, groupId: string, deps: DelegationDeps): Promise<RunDetails> {
   const group = await readRunDetails(repoPath, groupId);
+  if (isRunActive(group.run, deps.activeControllers)) {
+    throw new DelegationError("run_active", `Group ${groupId} has active work and cannot be applied.`);
+  }
   if (group.run.mode === "compare") {
     throw new DelegationError(
       "invalid_mode",
@@ -1457,12 +1500,85 @@ async function cancelAndSalvage(repoPath: string, id: string, deps: DelegationDe
   return run;
 }
 
+function beginAttemptPatch(
+  run: Run,
+  kind: "resume" | "continue",
+  instruction: string,
+  at: string,
+): Partial<Run> {
+  const attempts: RunAttempt[] = run.attempts?.map((attempt) => ({ ...attempt })) ?? [
+    {
+      id: `${run.id}:attempt-1`,
+      kind: "initial",
+      instruction: run.task,
+      status: run.status,
+      startedAt: run.startedAt ?? run.createdAt,
+      ...(run.completedAt ? { completedAt: run.completedAt } : {}),
+      ...(run.agentSessionId ? { agentSessionId: run.agentSessionId } : {}),
+    },
+  ];
+  const id = `${run.id}:attempt-${attempts.length + 1}`;
+  const status: RunStatus = run.mode === "review" ? "reviewing" : "running";
+  attempts.push({
+    id,
+    kind,
+    instruction,
+    status,
+    startedAt: at,
+    ...(run.agentSessionId ? { agentSessionId: run.agentSessionId } : {}),
+  });
+  return {
+    status,
+    startedAt: at,
+    completedAt: undefined,
+    decidedAt: undefined,
+    worktreeRemovedAt: undefined,
+    attempts,
+    activeAttemptId: id,
+  };
+}
+
+function completeAttemptPatch(run: Run, status: RunStatus, at: string): Partial<Run> {
+  const attempts = (run.attempts ?? []).map((attempt) =>
+    attempt.id === run.activeAttemptId
+      ? {
+          ...attempt,
+          status,
+          completedAt: at,
+          ...(run.agentSessionId ? { agentSessionId: run.agentSessionId } : {}),
+        }
+      : attempt,
+  );
+  return { status, completedAt: at, activeAttemptId: undefined, attempts };
+}
+
+function continuationTask(request: DelegateRequest, marker: "resume" | "continue", instruction: string, at: string): {
+  stored: DelegateRequest;
+  executionTask: string;
+} {
+  const continuationHistory = [
+    ...(request.continuationHistory ?? []),
+    { kind: marker, instruction, at },
+  ];
+  const stored: DelegateRequest = { ...request, continuationHistory };
+  // Native resume already owns the full transcript. A fresh-session continue needs the
+  // original task plus every prior direction because there is no provider conversation to load.
+  const executionTask = marker === "resume"
+    ? `[resume] ${instruction}`
+    : [
+        request.task,
+        ...continuationHistory.map((entry) => `[${entry.kind}] ${entry.instruction}`),
+      ].join("\n\n");
+  return { stored, executionTask };
+}
+
 async function* resumeChildDelegation(
   repoPath: string,
   childId: string,
   task: string,
   context: { findEntry(provider: string): AgentEntry | undefined },
   deps: DelegationDeps,
+  controller: AbortController,
 ): AsyncIterable<DelegationEvent> {
   const details = await readRunDetails(repoPath, childId);
   if (!details.run.agentSessionId) {
@@ -1472,7 +1588,7 @@ async function* resumeChildDelegation(
     marker: "resume",
     resumeSessionId: details.run.agentSessionId,
     missingWorktreeMessage: `Child run ${childId}'s worktree has been cleaned up and cannot be resumed.`,
-  });
+  }, controller);
 }
 
 async function* continueRunDelegation(
@@ -1481,12 +1597,13 @@ async function* continueRunDelegation(
   task: string,
   context: { findEntry(provider: string): AgentEntry | undefined },
   deps: DelegationDeps,
+  controller: AbortController,
 ): AsyncIterable<DelegationEvent> {
   const details = await readRunDetails(repoPath, runId);
   yield* rerunExistingWorktree(details, task, context, deps, {
     marker: "continue",
     missingWorktreeMessage: `Run ${runId}'s worktree has been cleaned up and cannot be continued.`,
-  });
+  }, controller);
 }
 
 async function* rerunExistingWorktree(
@@ -1495,9 +1612,16 @@ async function* rerunExistingWorktree(
   context: { findEntry(provider: string): AgentEntry | undefined },
   deps: DelegationDeps,
   options: { marker: "resume" | "continue"; resumeSessionId?: string; missingWorktreeMessage: string },
+  controller: AbortController,
 ): AsyncIterable<DelegationEvent> {
   const runId = details.run.id;
   const repoPath = details.run.repoPath;
+  if (details.run.status === "applied" || details.run.status === "discarded") {
+    throw new DelegationError(
+      "invalid_status",
+      `Run ${runId} is ${details.run.status} and cannot be resumed or continued.`,
+    );
+  }
   if (details.run.isolation.workspace === "worktree" && details.run.worktreePath && !existsSync(details.run.worktreePath)) {
     throw new DelegationError("worktree_missing", options.missingWorktreeMessage);
   }
@@ -1507,32 +1631,64 @@ async function* rerunExistingWorktree(
     throw new DelegationError("agent_unavailable", `Target agent "${details.run.targetAgent}" is not available.`);
   }
 
-  // Build a new request from the stored task plus the resume/continue task.
+  // Persist every direction. Native resume only receives the newest feedback because the
+  // provider owns the transcript; a fresh-session continue receives the full accumulated chain.
   const taskJson = await readJson<DelegateRequest>(details.artifacts.taskPath);
+  const attemptStartedAt = new Date().toISOString();
+  const continuation = continuationTask(taskJson, options.marker, task, attemptStartedAt);
+  await writeJson(details.artifacts.taskPath, continuation.stored);
   const request: DelegateRequest = {
-    ...taskJson,
+    ...continuation.stored,
     to: details.run.targetAgent,
-    task: `${taskJson.task}\n\n[${options.marker}] ${task}`,
+    task: continuation.executionTask,
     depth: (taskJson.depth ?? 0) + 1,
   };
 
   const workDir = details.run.isolation.workspace === "worktree" ? details.run.worktreePath : repoPath;
 
-  // Re-run agent in the existing worktree, capturing new events.
-  const controller = new AbortController();
-  deps.activeControllers.set(runId, controller);
+  details.run = await updateRun(details.run, beginAttemptPatch(details.run, options.marker, task, attemptStartedAt));
+  if (details.run.groupId) await recomputeGroupStatus(repoPath, details.run.groupId);
+
   let agentEvents: RuntimeEvent[] = [];
   let tests: TestResult[] = [];
   let verify: TestResult[] = [];
   let changedFiles: string[] = [];
   let diffSummary: DiffSummary | undefined;
-  let runStartedMs = Date.now();
+  const runStartedMs = Date.now();
   let agentDurationMs: number | undefined;
   let diffMs: number | undefined;
   let testDurationMs = 0;
   let verifyDurationMs = 0;
+  let outOfTreeChanges: OutOfTreeChange[] = [];
+  let mainWorkspaceSnapshot: OutOfTreeChange[] | undefined;
+  let workspaceSnapshot: string | undefined;
+  let sandboxChecked = false;
 
   try {
+    workspaceSnapshot = details.run.mode === "review" ? await captureStatus(workDir) : undefined;
+    mainWorkspaceSnapshot = details.run.isolation.workspace === "worktree"
+      ? await captureMainWorkspaceSnapshot(repoPath)
+      : undefined;
+
+    const hooks = await readHooksConfig(repoPath);
+    if (hooks.preLaunch?.length) {
+      const gate = await runGateHooks(
+        hooks,
+        {
+          event: "preLaunch",
+          runId,
+          repo: repoPath,
+          worktree: details.run.worktreePath,
+          mode: details.run.mode,
+          targetAgent: details.run.targetAgent,
+          task: request.task,
+          depth: details.run.depth,
+        },
+        workDir,
+      );
+      if (gate.blocked) throw new DelegationError("hook_blocked", gate.reason ?? "preLaunch hook blocked the run.");
+    }
+
     yield await recordEvent(details.artifacts.eventsPath, { type: "agent_start", runId, agent: details.run.targetAgent });
 
     const chat: ChatRequest = {
@@ -1542,6 +1698,9 @@ async function* rerunExistingWorktree(
         cwd: workDir,
         timeoutMs: request.timeoutMs,
         autoEdit: details.run.permissionProfile === "auto-edit",
+        readOnly:
+          details.run.permissionProfile === "read-only" &&
+          details.run.isolation.workspace === "shared",
         ...(request.model ? { model: request.model } : {}),
         ...(request.effort ? { effort: request.effort } : {}),
       },
@@ -1582,6 +1741,26 @@ async function* rerunExistingWorktree(
       if (event.type === "error") throw new DelegationError(event.code ?? "agent_failed", event.error);
     }
     agentDurationMs = Date.now() - agentStartedMs;
+
+    if (mainWorkspaceSnapshot) {
+      outOfTreeChanges = diffMainWorkspaceSnapshot(
+        mainWorkspaceSnapshot,
+        await captureMainWorkspaceSnapshot(repoPath),
+      );
+      sandboxChecked = true;
+      if (outOfTreeChanges.length) {
+        yield await recordEvent(details.artifacts.eventsPath, {
+          type: "sandbox_escape_detected",
+          runId,
+          changes: outOfTreeChanges,
+        });
+      }
+    }
+
+    if (details.run.mode === "review" && workspaceSnapshot !== undefined) {
+      await assertStatusUnchanged(workDir, workspaceSnapshot);
+      await writeFile(details.artifacts.diffPath as string, "");
+    }
 
     if (details.run.mode !== "review") {
       const diffStartedMs = Date.now();
@@ -1635,20 +1814,29 @@ async function* rerunExistingWorktree(
     }
 
     const failedTest = [...tests, ...verify].find((check) => check.status === "failed");
-    const newStatus = failedTest ? "failed" : "ready";
+    const newStatus: RunStatus = failedTest || outOfTreeChanges.length ? "failed" : "ready";
+    const completedAt = new Date().toISOString();
     const updatedRun = await updateRun(details.run, {
-      status: newStatus,
-      completedAt: new Date().toISOString(),
+      ...completeAttemptPatch(details.run, newStatus, completedAt),
     });
+    details.run = updatedRun;
+
+    if (
+      details.run.isolation.workspace === "worktree" &&
+      shouldCleanupWorktree(details.run.isolation.cleanup, details.run.status, changedFiles)
+    ) {
+      await removeWorktree(repoPath, details.run.worktreePath, deps.worktreeMutex);
+      details.run = await updateRun(details.run, { worktreeRemovedAt: new Date().toISOString() });
+    }
 
     const result = attachReviewArtifacts(
       buildRunResult(
-        updatedRun,
+        details.run,
         details.artifacts,
         changedFiles,
         tests,
         agentEvents,
-        [],
+        outOfTreeChanges,
         buildTelemetry({ runStartedMs, agentEvents, agentDurationMs, diffMs, testDurationMs, verifyDurationMs }),
       ),
       changedFiles,
@@ -1665,7 +1853,7 @@ async function* rerunExistingWorktree(
       status: newStatus,
       reportPath: details.artifacts.reportPath,
       resultPath: details.artifacts.resultPath,
-      verdict: buildRunVerdict(updatedRun, result),
+      verdict: buildRunVerdict(details.run, result),
     });
 
     // Recompute parent group, then re-run the split fan-in merge so a narrowed child
@@ -1682,6 +1870,24 @@ async function* rerunExistingWorktree(
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const code = err instanceof DelegationError ? err.code : "internal";
+    if (mainWorkspaceSnapshot && !sandboxChecked) {
+      try {
+        outOfTreeChanges = diffMainWorkspaceSnapshot(
+          mainWorkspaceSnapshot,
+          await captureMainWorkspaceSnapshot(repoPath),
+        );
+        sandboxChecked = true;
+        if (outOfTreeChanges.length) {
+          yield await recordEvent(details.artifacts.eventsPath, {
+            type: "sandbox_escape_detected",
+            runId,
+            changes: outOfTreeChanges,
+          });
+        }
+      } catch {
+        // Preserve the original failure when the post-failure snapshot itself cannot be read.
+      }
+    }
     if (details.run.mode !== "review") {
       try {
         const diffStartedMs = Date.now();
@@ -1694,12 +1900,18 @@ async function* rerunExistingWorktree(
         // ignore diff error on failure path
       }
     }
-    details.run = await updateRun(details.run, {
-      // A watchdog stall aborts the controller to kill the subprocess, but it's a failure,
-      // not a user cancellation — only a genuine cancel (no agent_stalled) reads as cancelled.
-      status: controller.signal.aborted && code !== "agent_stalled" ? "cancelled" : "failed",
-      completedAt: new Date().toISOString(),
-    });
+    // A watchdog stall aborts the controller to kill the subprocess, but it's a failure,
+    // not a user cancellation — only a genuine cancel (no agent_stalled) reads as cancelled.
+    const status: RunStatus = controller.signal.aborted && code !== "agent_stalled" ? "cancelled" : "failed";
+    const completedAt = new Date().toISOString();
+    details.run = await updateRun(details.run, completeAttemptPatch(details.run, status, completedAt));
+    if (
+      details.run.isolation.workspace === "worktree" &&
+      shouldCleanupWorktree(details.run.isolation.cleanup, details.run.status, changedFiles)
+    ) {
+      await removeWorktree(repoPath, details.run.worktreePath, deps.worktreeMutex);
+      details.run = await updateRun(details.run, { worktreeRemovedAt: new Date().toISOString() });
+    }
     const result = attachReviewArtifacts(
       buildRunResult(
         details.run,
@@ -1707,7 +1919,7 @@ async function* rerunExistingWorktree(
         changedFiles,
         tests,
         agentEvents,
-        [],
+        outOfTreeChanges,
         buildTelemetry({ runStartedMs, agentEvents, agentDurationMs, diffMs, testDurationMs, verifyDurationMs }),
         error,
       ),
@@ -1719,13 +1931,19 @@ async function* rerunExistingWorktree(
     );
     await writeJson(details.artifacts.resultPath, result);
     await writeReport(details.artifacts.reportPath, result);
-    yield await recordEvent(details.artifacts.eventsPath, { type: "run_error", runId, error, code });
+    yield await recordEvent(details.artifacts.eventsPath, {
+      type: "run_error",
+      runId,
+      error,
+      code,
+      status: details.run.status,
+      reportPath: details.artifacts.reportPath,
+      resultPath: details.artifacts.resultPath,
+      verdict: buildRunVerdict(details.run, result),
+    });
     if (details.run.groupId) {
       await recomputeGroupStatus(repoPath, details.run.groupId);
     }
-  } finally {
-    controller.abort();
-    deps.activeControllers.delete(runId);
   }
 }
 
@@ -1869,6 +2087,9 @@ async function* runSingleDelegation(
   let diffMs: number | undefined;
   let testDurationMs = 0;
   let verifyDurationMs = 0;
+  let mainWorkspaceSnapshot: OutOfTreeChange[] | undefined;
+  let workspaceSnapshot: string | undefined;
+  let sandboxChecked = false;
 
   try {
     const mode = request.mode ?? "implement";
@@ -1908,7 +2129,6 @@ async function* runSingleDelegation(
     yield await recordEvent(artifacts.eventsPath, { type: "run_start", runId: run.id, status: run.status });
 
     run = await updateRun(run, { status: "planning", startedAt: new Date().toISOString() });
-    const workspaceSnapshot = isolation.workspace === "shared" ? await captureStatus(repoPath) : undefined;
     if (isolation.workspace === "worktree") {
       const worktreeStartedMs = Date.now();
       const baseRef = await resolveBaseRef(repoPath, isolation.baseRef);
@@ -1924,8 +2144,9 @@ async function* runSingleDelegation(
     } else if (mode === "implement" && permissionProfile === "auto-edit") {
       await assertWorkspaceClean(repoPath);
     }
-    const mainWorkspaceSnapshot =
-      isolation.workspace === "worktree" ? await captureMainWorkspaceSnapshot(repoPath) : undefined;
+    const workDir = isolation.workspace === "worktree" ? worktreePath : repoPath;
+    workspaceSnapshot = mode === "review" ? await captureStatus(workDir) : undefined;
+    mainWorkspaceSnapshot = isolation.workspace === "worktree" ? await captureMainWorkspaceSnapshot(repoPath) : undefined;
 
     // preLaunch gate: a precondition hook that can block before we burn an agent run. Runs in
     // the workspace the agent will use; a non-zero exit throws → the run lands as failed.
@@ -1947,7 +2168,6 @@ async function* runSingleDelegation(
     controller = new AbortController();
     deps.activeControllers.set(run.id, controller);
 
-    const workDir = isolation.workspace === "worktree" ? worktreePath : repoPath;
     const chat: ChatRequest = {
       provider: request.to,
       messages: [{ role: "user", content: buildDelegationPrompt(run, request, deps.defaultForbidden) }],
@@ -1955,6 +2175,7 @@ async function* runSingleDelegation(
         cwd: workDir,
         timeoutMs: request.timeoutMs,
         autoEdit: permissionProfile === "auto-edit",
+        readOnly: permissionProfile === "read-only" && isolation.workspace === "shared",
         ...(request.model ? { model: request.model } : {}),
         ...(request.effort ? { effort: request.effort } : {}),
       },
@@ -2003,6 +2224,7 @@ async function* runSingleDelegation(
     if (mainWorkspaceSnapshot) {
       const mainWorkspaceAfter = await captureMainWorkspaceSnapshot(repoPath);
       outOfTreeChanges = diffMainWorkspaceSnapshot(mainWorkspaceSnapshot, mainWorkspaceAfter);
+      sandboxChecked = true;
       if (outOfTreeChanges.length) {
         yield await recordEvent(artifacts.eventsPath, {
           type: "sandbox_escape_detected",
@@ -2013,9 +2235,12 @@ async function* runSingleDelegation(
     }
 
     if (mode === "review") {
-      if (workspaceSnapshot !== undefined) await assertStatusUnchanged(repoPath, workspaceSnapshot);
+      if (workspaceSnapshot !== undefined) await assertStatusUnchanged(workDir, workspaceSnapshot);
       await writeFile(artifacts.diffPath as string, "");
-      run = await updateRun(run, { status: "ready", completedAt: new Date().toISOString() });
+      run = await updateRun(run, {
+        status: outOfTreeChanges.length ? "failed" : "ready",
+        completedAt: new Date().toISOString(),
+      });
       const result: RunResult = buildRunResult(
         run,
         artifacts,
@@ -2150,6 +2375,24 @@ async function* runSingleDelegation(
     const error = err instanceof Error ? err.message : String(err);
     const code = err instanceof DelegationError ? err.code : "internal";
     if (run && artifacts) {
+      if (mainWorkspaceSnapshot && !sandboxChecked) {
+        try {
+          outOfTreeChanges = diffMainWorkspaceSnapshot(
+            mainWorkspaceSnapshot,
+            await captureMainWorkspaceSnapshot(repoPath),
+          );
+          sandboxChecked = true;
+          if (outOfTreeChanges.length) {
+            yield await recordEvent(artifacts.eventsPath, {
+              type: "sandbox_escape_detected",
+              runId: run.id,
+              changes: outOfTreeChanges,
+            });
+          }
+        } catch {
+          // Keep the original run failure if the post-failure snapshot cannot be read.
+        }
+      }
       // A watchdog stall aborts the controller to kill the subprocess, but it's a failure,
       // not a user cancellation — only a genuine cancel (no agent_stalled) reads as cancelled.
       const status = controller?.signal.aborted && code !== "agent_stalled" ? "cancelled" : "failed";
@@ -2924,7 +3167,7 @@ function diffMainWorkspaceSnapshot(before: OutOfTreeChange[], after: OutOfTreeCh
 async function assertStatusUnchanged(repoPath: string, before: string): Promise<void> {
   const after = await captureStatus(repoPath);
   if (after !== before) {
-    throw new DelegationError("read_only_modified", "Read-only run changed the shared working tree.");
+    throw new DelegationError("read_only_modified", "Read-only run changed its execution workspace.");
   }
 }
 
@@ -3187,6 +3430,16 @@ async function writeReport(path: string, result: RunResult): Promise<void> {
     ? result.gateWarnings.map((warning) => `- ${warning}`).join("\n")
     : "No gate warnings.";
   const telemetryLines = formatTelemetry(result.telemetry);
+  const attemptLines = run.attempts?.length
+    ? run.attempts
+        .map((attempt, index) => {
+          const duration = attempt.completedAt
+            ? Math.max(0, Date.parse(attempt.completedAt) - Date.parse(attempt.startedAt))
+            : undefined;
+          return `${index + 1}. ${attempt.kind} — ${attempt.status}${duration !== undefined ? ` — ${duration} ms` : " — active"} — ${firstLine(attempt.instruction)}`;
+        })
+        .join("\n")
+    : undefined;
 
   // Use childResults if present, fall back to compareResults for backward compat.
   const childResults = result.childResults ?? result.compareResults;
@@ -3268,6 +3521,10 @@ async function writeReport(path: string, result: RunResult): Promise<void> {
     "",
     run.worktreeRemovedAt ? `Worktree Removed At: ${run.worktreeRemovedAt}` : undefined,
     run.worktreeRemovedAt ? "" : undefined,
+    attemptLines ? "## Attempts" : undefined,
+    attemptLines ? "" : undefined,
+    attemptLines,
+    attemptLines ? "" : undefined,
     run.role !== "group" ? "## Portico Observations" : undefined,
     run.role !== "group" ? "" : undefined,
     run.role !== "group" ? formatObservations(result, changedFiles, reviewDecision) : undefined,

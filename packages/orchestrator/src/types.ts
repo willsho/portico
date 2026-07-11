@@ -9,6 +9,12 @@ export type CleanupPolicy = "manual" | "onNoChanges" | "onSuccess" | "always";
 
 export type PermissionProfile = "default" | "read-only" | "auto-edit";
 
+export interface DelegationContinuation {
+  kind: "resume" | "continue";
+  instruction: string;
+  at: string;
+}
+
 export interface WorkspaceIsolation {
   workspace: WorkspaceIsolationMode;
   /** Git ref used when creating an isolated worktree. Defaults to HEAD. */
@@ -110,6 +116,19 @@ export interface DelegateRequest {
   /** Paths/patterns the caller expects this run to change. Drives the report's Coverage section
    *  and a coverage-gap warning when an expected path is left untouched. */
   expectedChangePaths?: string[];
+  /** Persisted feedback history for resume/continue. Fresh-session continues receive the
+   * original task plus this full history; native resumes receive only the newest direction. */
+  continuationHistory?: DelegationContinuation[];
+}
+
+export interface RunAttempt {
+  id: string;
+  kind: "initial" | "resume" | "continue";
+  instruction: string;
+  status: RunStatus;
+  startedAt: string;
+  completedAt?: string;
+  agentSessionId?: string;
 }
 
 export interface Run {
@@ -158,6 +177,10 @@ export interface Run {
   expectNoChanges?: boolean;
   /** Paths/patterns the caller expects this run to change (from DelegateRequest). */
   expectedChangePaths?: string[];
+  /** Execution attempts. Added lazily on the first resume/continue for old run.json files. */
+  attempts?: RunAttempt[];
+  /** Attempt currently executing; absent on a terminal run. */
+  activeAttemptId?: string;
 }
 
 export interface RunArtifact {

@@ -194,14 +194,14 @@ portico cleanup --failed --older-than 7d
 
 Each run writes artifacts under `.portico/runs/<run_id>/`:
 
-- `task.json` — original delegation request
+- `task.json` — original delegation request plus persisted resume/continue feedback history
 - `events.ndjson` — full delegation event log
 - `agent.ndjson` — target agent runtime events
 - `test.log` — configured test command output
 - `diff.patch` — patch produced from the isolated worktree
-- `report.md` — human-readable summary, Portico observations, warnings, telemetry, and next actions
+- `report.md` — human-readable summary, per-attempt history, Portico observations, warnings, telemetry, and next actions
 - `result.json` — stable machine-readable run result, including changed files,
-  out-of-tree changes, the `reviewDecision`, gate warnings, and telemetry
+  out-of-tree changes, the `reviewDecision`, gate warnings, telemetry, and the run's attempts
 
 Worktrees live under `.portico/worktrees/<run_id>/`. Portico excludes `.portico/` from the
 repo's local git exclude file so artifacts and worktrees do not appear as ordinary
@@ -226,9 +226,12 @@ Delegation controls in the MVP:
 - `--base-ref <ref>` chooses the git ref used for isolated worktrees. Use
   `--base-ref defaultBranch` to branch from the repo's default branch when available.
 - `--cleanup manual|onNoChanges|onSuccess|always` controls automatic worktree cleanup.
-- `--permission-profile default|read-only|auto-edit` controls whether Portico asks the
-  provider adapter for autonomous editing. Shared auto-edit runs require a clean working
-  tree so Portico can attribute the resulting diff.
+- `--permission-profile default|read-only|auto-edit` controls provider permissions. Shared
+  read-only reviews fail closed unless the provider declares a native read-only mode (Claude
+  uses `plan`; Codex uses its `read-only` sandbox; Cursor uses plan mode), and Portico still
+  verifies git status afterwards. A worktree-isolated review may use the worktree itself as
+  the containment boundary for providers without native read-only support. Shared auto-edit
+  runs require a clean working tree so Portico can attribute the resulting diff.
 - `--model <id>` selects the target agent's model (e.g. `opus` or `claude-opus-4-8`) and
   `--effort <level>` its reasoning effort (e.g. `low|medium|high`), where the adapter supports
   them. Portico translates each to the agent's native flag; omit them to use the agent's own
@@ -251,20 +254,26 @@ Delegation controls in the MVP:
 - `--judge-to <agent> [--judge-instruction "..."]` adds an optional read-only judge: for
   compare it ranks the candidates and records a `recommendedChildId`; for split it vets the
   merged result with an `approve` / `needs_attention` verdict. The judge never changes apply
-  semantics — you still decide.
+  semantics — you still decide. Judges run in isolated worktrees so a provider without a
+  native read-only mode cannot modify the caller checkout.
 - `--child '{"to":"agent","permissionProfile":"auto-edit","label":"c1"}'` (repeatable)
   defines heterogeneous child specs with per-child agent, task, permission profile, model,
   effort, and path policy. The old `--compare-to` syntax is normalized into children.
 - `--resume <child_id> (--task "new task" | --task-file <path>)` re-runs a child in its existing
   worktree **and native agent session** to iterate on a fix, regenerating the diff and recomputing
   the group status (and, for a split group, re-running the fan-in merge). Requires a stored
-  `agentSessionId`.
+  `agentSessionId`. Every launch re-runs `preLaunch`, read-only checks, and sandbox-escape
+  detection. The run is marked active while it executes, so apply/discard/another continuation
+  fail with `run_active` instead of racing the agent.
 - `--continue <run_id> (--task "new task" | --task-file <path>)` re-runs a run in its existing
   worktree with a fresh agent session. It does not require or pass `agentSessionId`; continuation
-  comes from the partial files already in the worktree plus the new `[continue]` task text.
+  comes from the partial files already in the worktree plus the original task and the complete
+  persisted feedback chain. `run.json`/`report.md` retain a separate timing/status record for
+  every attempt.
 - Test commands come from repeated `--test` flags or `.portico/config.json`
   `testCommands`.
-- Worktree runs snapshot the caller's main checkout before and after the agent runs. If
+- Worktree runs snapshot the caller's main checkout before and after every initial, resumed,
+  or continued agent attempt. If
   Portico observes out-of-tree changes, it marks the run failed, emits a
   `sandbox_escape_detected` event, and records `sandboxEscaped` / `outOfTreeChanges` in
   `result.json`.
@@ -276,7 +285,8 @@ Delegation controls in the MVP:
 - **Lifecycle gate hooks** (`.portico/config.json` `hooks`) let a repo block a delegation at two
   points: `preLaunch` (after the worktree, before the agent — aborts the run) and `preApply`
   (before any patch lands, for every apply shape — blocks the apply). Each hook gets a JSON
-  payload on stdin and is fail-closed (non-zero exit, spawn error, or timeout all block). Use it
+  payload on stdin and is fail-closed (non-zero exit, spawn error, or timeout all block).
+  `preLaunch` runs again for every resume/continue attempt. Use it
   for a secret scan / license check / custom lint that must pass before code reaches the main
   tree. See [docs/configuration.md](docs/configuration.md#lifecycle-hooks).
 - `integrate <group_id>` merges an implement/split group's **ready** children into one patch
@@ -485,14 +495,16 @@ export interface AgentAdapter {
   stdout as `content`. The universal fallback; currently drives `codex` (`codex exec`),
   `gemini` (`gemini --prompt <prompt>`), `antigravity` (`agy -p -` with stdin),
   `opencode` (`opencode run <prompt>`), and `cursor` (`cursor-agent -p <prompt>`, with
-  `--trust` always passed and `--force` as the auto-edit override).
+  `--trust` always passed, `--force` as the auto-edit override, and plan mode for read-only).
 - **stream-json** — parses Claude Code's `claude -p --output-format stream-json
   --include-partial-messages`: token-level `content` / `reasoning` deltas, `tool_call` /
-  `tool_result` events, and `--resume`-based session continuity. Drives `claude`.
+  `tool_result` events, and `--resume`-based session continuity. Drives `claude`; shared
+  read-only requests use Claude's plan permission mode.
 - **codex** — driven through `codex exec --json`; its structured protocol is deferred until
   the non-interactive contract is confirmed stable. Resume continues a prior session via
   `codex exec resume <id>` (the native `thread_id` is captured from `thread.started` and
   pinned; resume omits `--sandbox` since codex restores the session's persisted policy).
+  New read-only sessions use `--sandbox read-only`.
 - **gemini / antigravity / opencode / cursor** — driven through generic-cli non-interactive modes.
   Antigravity is discovered as `agy` first, then `antigravity`; `PORTICO_ANTIGRAVITY_PATH`
   can pin an explicit binary. Its persistent CLI settings live under
