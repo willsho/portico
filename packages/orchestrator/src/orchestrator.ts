@@ -143,19 +143,28 @@ export function createDelegationOrchestrator(options: OrchestratorOptions = {}):
 
     async listRuns(repo, opts) {
       const repoPath = await resolveRepo(repo);
-      let all = await readAllRuns(repoPath);
-      if (opts?.status?.length) {
-        const wanted = new Set(opts.status);
-        all = all.filter((run) => wanted.has(run.status));
-      }
-      if (opts?.sinceMs !== undefined) {
-        const cutoff = Date.now() - opts.sinceMs;
-        all = all.filter((run) => Date.parse(run.createdAt) >= cutoff);
-      }
+      const all = await readAllRuns(repoPath);
+      const wanted = opts?.status?.length ? new Set(opts.status) : undefined;
+      const cutoff = opts?.sinceMs !== undefined ? Date.now() - opts.sinceMs : undefined;
+      const matches = (run: Run) =>
+        (!wanted || wanted.has(run.status)) &&
+        (cutoff === undefined || Date.parse(run.createdAt) >= cutoff);
       const annotate = (run: Run) => annotateRun(run, activeControllers, repoPath);
-      if (opts?.flat) return Promise.all(all.map(annotate));
+      if (opts?.flat) return Promise.all(all.filter(matches).map(annotate));
+
+      // Fold before filtering. Filtering the flat records first can remove a group's parent or
+      // some of its siblings, corrupting progress (for example 1 ready + 1 failed becomes 1/1
+      // ready) and making a child look like a standalone run to interactive clients. A folded
+      // group matches when the parent or any child matches, but always retains all children so
+      // its hierarchy and action semantics stay intact.
+      const folded = foldRuns(all);
+      const filtered = folded.filter((run) => {
+        if (matches(run)) return true;
+        const children = (run as unknown as Record<string, unknown>)["_children"] as Run[] | undefined;
+        return (children ?? []).some(matches);
+      });
       return Promise.all(
-        foldRuns(all).map(async (group) => {
+        filtered.map(async (group) => {
           const children = (group as unknown as Record<string, unknown>)["_children"] as Run[] | undefined;
           if (children) (group as unknown as Record<string, unknown>)["_children"] = await Promise.all(children.map(annotate));
           return annotate(group);
@@ -204,6 +213,16 @@ export function createDelegationOrchestrator(options: OrchestratorOptions = {}):
       const repoPath = await resolveRepo(repo);
       const details = await readRunDetails(repoPath, id);
       const role = details.run.role ?? "single";
+
+      if (role === "child") {
+        const groupId = details.run.groupId ?? details.run.parentRunId;
+        throw new DelegationError(
+          "apply_requires_group",
+          groupId
+            ? `Run ${id} is a child of group ${groupId}. Use \`portico apply ${groupId} --child ${id}\` so group state stays consistent.`
+            : `Run ${id} is a child run with no group id and cannot be applied directly.`,
+        );
+      }
 
       if (role === "group") {
         if (opts?.all) {
@@ -1762,7 +1781,9 @@ async function computeProgress(
   controllers: Map<string, AbortController>,
 ): Promise<RunProgress> {
   const { run, artifacts } = details;
-  const active = isRunActive(run, controllers) || ACTIVE_STATUSES.has(run.status);
+  // Phase is persisted; activity is live process state. Keeping these separate lets callers
+  // distinguish a genuinely running agent from an orphaned in-flight status after a daemon exit.
+  const active = isRunActive(run, controllers);
   let lastEvent: RunProgress["lastEvent"];
   try {
     const text = await readFile(artifacts.eventsPath, "utf8");

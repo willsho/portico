@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { watchCommand } from "../src/commands/watch.ts";
+import { applyArgsFor, normalizeKey, watchCommand } from "../src/commands/watch.ts";
+import { normalizeRun, type RunRow } from "../src/tui/board.ts";
 
 const RUNS = {
   runs: [
@@ -90,4 +91,52 @@ test("watch --to filters runs by target agent (keeping groups with a matching ch
   } finally {
     console.log = originalLog;
   }
+});
+
+test("watch rejects invalid poll intervals before fetching", async () => {
+  const errors: string[] = [];
+  const originalError = console.error;
+  const originalFetch = globalThis.fetch;
+  let fetched = false;
+  console.error = (message?: unknown) => errors.push(String(message ?? ""));
+  globalThis.fetch = async () => {
+    fetched = true;
+    return new Response(JSON.stringify(RUNS));
+  };
+  try {
+    for (const interval of ["nope", "Infinity", "249", "250.5"]) {
+      assert.equal(await watchCommand(["--once", "--interval", interval]), 1);
+    }
+    assert.equal(fetched, false);
+    assert.ok(errors.every((message) => message.includes("invalid --interval")));
+  } finally {
+    console.error = originalError;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("apply planning uses persisted child role even when the row is visually top-level", () => {
+  const child = normalizeRun({
+    id: "child_1",
+    status: "ready",
+    role: "child",
+    groupId: "group_1",
+    task: "candidate",
+    targetAgent: "codex",
+    mode: "implement",
+    updatedAt: "2026-06-20T00:00:00.000Z",
+    createdAt: "2026-06-20T00:00:00.000Z",
+  } as never);
+  const row: RunRow = { run: child, bucket: "decide", isChild: false };
+  assert.deepEqual(applyArgsFor(row), {
+    args: ["group_1", "--child", "child_1"],
+    target: "child_1",
+  });
+});
+
+test("readline keypress normalization preserves arrows and control keys", () => {
+  assert.equal(normalizeKey("", { name: "up", sequence: "\x1b[A" }), "up");
+  assert.equal(normalizeKey("", { name: "return", sequence: "\r" }), "enter");
+  assert.equal(normalizeKey("\x03", { name: "c", ctrl: true }), "ctrl-c");
+  assert.equal(normalizeKey("J", { name: "j" }), "j");
 });

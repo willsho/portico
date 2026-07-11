@@ -5,6 +5,7 @@
 // a one-shot snapshot so the command stays scriptable.
 
 import { parseArgs } from "node:util";
+import { emitKeypressEvents } from "node:readline";
 import { authHeaders, daemonUrl, fetchWithRetry, resolveRepoArg } from "./http.ts";
 import { applyCommand, cancelCommand, discardCommand, integrateCommand, logsCommand, statusCommand } from "./runs.ts";
 import { reviewCommand } from "./review.ts";
@@ -54,7 +55,7 @@ Options:
   --needs-review           Shorthand for --status ${DECISION_STATUSES}
   --to <agent>             Only runs targeting this agent
   --since <dur>            Only runs created within this window (e.g. 30m, 2h)
-  --interval <ms>          Poll interval (default 2000)
+  --interval <ms>          Poll interval, integer 250..2147483647 (default 2000)
   --once                   Render a single snapshot and exit (also the non-TTY default)
   --json                   Print the runs JSON once and exit
   --notify                 OS-notify when a run enters ready/partial/conflict/failed (macOS)
@@ -74,7 +75,15 @@ Options:
     }
   }
 
-  const interval = values.interval ? Math.max(250, Number(values.interval)) : 2000;
+  let interval = 2000;
+  if (values.interval !== undefined) {
+    const parsed = Number(values.interval);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 250 || parsed > 2_147_483_647) {
+      console.error(`[portico] invalid --interval: ${values.interval} (expected an integer from 250 to 2147483647 ms)`);
+      return 1;
+    }
+    interval = parsed;
+  }
   const repo = resolveRepoArg(values.repo);
   const ctx: WatchCtx = { repo, url: values.url, token: values.token };
   const fetchOpts = { statusFilter, sinceMs, to: values.to };
@@ -111,12 +120,12 @@ interface FetchOpts {
   to?: string;
 }
 
-async function fetchRuns(ctx: WatchCtx, opts: FetchOpts): Promise<{ runs: Run[] }> {
+async function fetchRuns(ctx: WatchCtx, opts: FetchOpts, signal?: AbortSignal): Promise<{ runs: Run[] }> {
   const params = [`repo=${encodeURIComponent(ctx.repo)}`];
   if (opts.statusFilter) params.push(`status=${encodeURIComponent(opts.statusFilter)}`);
   if (opts.sinceMs !== undefined) params.push(`since=${opts.sinceMs}`);
   const url = `${daemonUrl(ctx.url)}/runs?${params.join("&")}`;
-  const res = await fetchWithRetry(url, { headers: authHeaders(ctx.token) });
+  const res = await fetchWithRetry(url, { headers: authHeaders(ctx.token), signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const body = (await res.json()) as { runs: Run[] };
   if (opts.to) body.runs = body.runs.filter((r) => targetsAgent(r, opts.to as string));
@@ -142,6 +151,9 @@ async function runInteractive(ctx: WatchCtx, opts: FetchOpts, interval: number, 
   let keyResolver: ((key: string) => void) | undefined;
   let suspended = false;
   let stopped = false;
+  let actionInFlight = false;
+  let activeAbort: AbortController | undefined;
+  const pollAbort = new AbortController();
   let lastFrame = "";
 
   const stdin = process.stdin;
@@ -150,25 +162,40 @@ async function runInteractive(ctx: WatchCtx, opts: FetchOpts, interval: number, 
   const repaint = (force = false) => {
     if (suspended) return;
     const repoLabel = ctx.repo === process.cwd() ? "" : ctx.repo;
-    const frame = `${renderFrame(runs, selectedId, { repoLabel })}${banner ? `\n\n${banner}` : ""}\n`;
+    const availableRows = Math.max(6, (stdout.rows ?? 24) - (banner ? 2 : 0));
+    const frame = `${renderFrame(runs, selectedId, {
+      repoLabel,
+      columns: stdout.columns ?? 100,
+      rows: availableRows,
+    })}${banner ? `\n\n${banner}` : ""}\n`;
     if (!force && frame === lastFrame) return;
     lastFrame = frame;
     stdout.write("\x1b[H" + frame + "\x1b[J");
   };
 
-  const poll = async () => {
-    try {
-      const body = await fetchRuns(ctx, opts);
-      runs = body.runs.map(normalizeRun);
-      banner = "";
-      if (doNotify) fireTransitionNotifications(runs, lastStatus);
-      lastStatus = new Map(allRuns(runs).map((r) => [r.id, r.status]));
-      const rows = selectableRows(runs);
-      if (!rows.some((row) => row.run.id === selectedId)) selectedId = rows[0]?.run.id;
-    } catch (err) {
-      banner = `\x1b[31m⚠ daemon unreachable (${err instanceof Error ? err.message : String(err)}). retrying…\x1b[0m`;
-    }
-    repaint();
+  let pollInFlight: Promise<void> | undefined;
+  const poll = (): Promise<void> => {
+    if (pollInFlight) return pollInFlight;
+    const current = (async () => {
+      try {
+        const body = await fetchRuns(ctx, opts, pollAbort.signal);
+        runs = body.runs.map(normalizeRun);
+        banner = "";
+        if (doNotify) fireTransitionNotifications(runs, lastStatus);
+        lastStatus = new Map(allRuns(runs).map((r) => [r.id, r.status]));
+        const rows = selectableRows(runs);
+        if (!rows.some((row) => row.run.id === selectedId)) selectedId = rows[0]?.run.id;
+      } catch (err) {
+        if (!stopped) {
+          banner = `\x1b[31m⚠ daemon unreachable (${err instanceof Error ? err.message : String(err)}). retrying…\x1b[0m`;
+        }
+      }
+      repaint();
+    })();
+    pollInFlight = current;
+    return current.finally(() => {
+      if (pollInFlight === current) pollInFlight = undefined;
+    });
   };
 
   const move = (delta: number) => {
@@ -184,29 +211,51 @@ async function runInteractive(ctx: WatchCtx, opts: FetchOpts, interval: number, 
 
   const selectedRow = (): RunRow | undefined => selectableRows(runs).find((r) => r.run.id === selectedId);
 
+  const requestStop = () => {
+    stopped = true;
+    pollAbort.abort();
+    activeAbort?.abort();
+  };
+
   const readKey = (next: Mode): Promise<string> =>
     new Promise((resolve) => {
       mode = next;
       keyResolver = resolve;
     });
 
-  /** Suspend the board, run an action with cooked I/O, wait for a keypress, then resume. */
-  const suspend = async (fn: () => Promise<unknown>) => {
+  /** Suspend board painting, run an action, wait for a keypress, then resume. Stdin stays in
+   * raw mode so Ctrl+C remains under this driver's control and terminal cleanup is guaranteed. */
+  const suspend = async (fn: () => Promise<unknown>, abort?: AbortController) => {
     suspended = true;
-    stdin.setRawMode(false);
+    activeAbort = abort;
     lastFrame = "";
     stdout.write("\x1b[2J\x1b[H\x1b[?25h");
     try {
       await fn();
     } catch (err) {
-      console.error(`[portico] ${err instanceof Error ? err.message : String(err)}`);
+      if (!abort?.signal.aborted) console.error(`[portico] ${err instanceof Error ? err.message : String(err)}`);
     }
-    stdout.write("\n— press any key to return to watch —");
-    stdin.setRawMode(true);
-    await readKey("pause");
+    activeAbort = undefined;
+    if (!stopped && !abort?.signal.aborted) {
+      stdout.write("\n— press any key to return to watch —");
+      await readKey("pause");
+    }
     stdout.write("\x1b[?25l");
     suspended = false;
-    await poll();
+    if (!stopped) await poll();
+  };
+
+  const launchAction = (fn: () => Promise<void>) => {
+    if (actionInFlight) return;
+    actionInFlight = true;
+    void fn()
+      .catch((err) => {
+        banner = `\x1b[31m⚠ ${err instanceof Error ? err.message : String(err)}\x1b[0m`;
+        repaint();
+      })
+      .finally(() => {
+        actionInFlight = false;
+      });
   };
 
   const doApply = async (row: RunRow) => {
@@ -217,6 +266,7 @@ async function runInteractive(ctx: WatchCtx, opts: FetchOpts, interval: number, 
       return;
     }
     const guard = await guardLine(ctx, plan.target);
+    if (stopped) return;
     banner = `apply ${plan.target} — ${guard}  (y to confirm, any other key cancels)`;
     repaint();
     const key = await readKey("confirm");
@@ -249,6 +299,17 @@ async function runInteractive(ctx: WatchCtx, opts: FetchOpts, interval: number, 
       resolve?.(key);
       return;
     }
+    if (suspended) {
+      if (key === "ctrl-c") {
+        if (activeAbort) activeAbort.abort();
+        else requestStop();
+      }
+      return;
+    }
+    if (actionInFlight) {
+      if (key === "q" || key === "escape" || key === "ctrl-c") requestStop();
+      return;
+    }
     // normal mode
     const row = selectedRow();
     switch (key) {
@@ -263,60 +324,86 @@ async function runInteractive(ctx: WatchCtx, opts: FetchOpts, interval: number, 
       case "q":
       case "escape":
       case "ctrl-c":
-        stopped = true;
+        requestStop();
         return;
       case "a":
-        if (row) void doApply(row);
+        if (row) launchAction(() => doApply(row));
         return;
       case "d":
-        if (row) void confirmAction("discard", row.run.id);
+        if (row) launchAction(() => confirmAction("discard", row.run.id));
         return;
       case "c":
-        if (row) void confirmAction("cancel", row.run.id);
+        if (row) launchAction(() => confirmAction("cancel", row.run.id));
         return;
       case "f":
-        if (row) void suspend(() => logsCommand([row.run.id, "--follow", ...scope(ctx)]));
+        if (row) {
+          launchAction(async () => {
+            const abort = new AbortController();
+            await suspend(() => logsCommand([row.run.id, "--follow", ...scope(ctx)], abort.signal), abort);
+          });
+        }
         return;
       case "enter":
-        if (row) void suspend(() => statusCommand([row.run.id, ...scope(ctx)]));
+        if (row) launchAction(() => suspend(() => statusCommand([row.run.id, ...scope(ctx)])));
         return;
       case "r":
-        if (row) void groupAction(row, "review", reviewCommand, ctx, (b) => (banner = b), repaint, suspend);
+        if (row) launchAction(() => groupAction(row, "review", reviewCommand, ctx, (b) => (banner = b), repaint, suspend));
         return;
       case "i":
-        if (row) void groupAction(row, "integrate", integrateCommand, ctx, (b) => (banner = b), repaint, suspend);
+        if (row) launchAction(() => groupAction(row, "integrate", integrateCommand, ctx, (b) => (banner = b), repaint, suspend));
         return;
       default:
         return;
     }
   };
 
-  const onData = (chunk: Buffer) => onKey(parseKey(chunk.toString("utf8")));
+  const onKeypress = (text: string, key: Keypress = {}) => onKey(normalizeKey(text, key));
+  const onResize = () => repaint(true);
+  const onSignal = () => {
+    requestStop();
+    if (mode === "confirm" || mode === "pause") {
+      const resolve = keyResolver;
+      keyResolver = undefined;
+      mode = "normal";
+      resolve?.("ctrl-c");
+    }
+  };
 
+  emitKeypressEvents(stdin);
   stdin.setRawMode(true);
   stdin.resume();
-  stdin.on("data", onData);
+  stdin.on("keypress", onKeypress);
+  stdout.on("resize", onResize);
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"); // alternate screen + hide cursor
 
   let timer: NodeJS.Timeout | undefined;
   let check: NodeJS.Timeout | undefined;
   try {
     await poll();
-    timer = setInterval(() => {
-      if (!suspended && mode === "normal") void poll();
-    }, interval);
+    const schedulePoll = () => {
+      timer = setTimeout(async () => {
+        if (!suspended && mode === "normal" && !actionInFlight) await poll();
+        if (!stopped) schedulePoll();
+      }, interval);
+    };
+    if (!stopped) schedulePoll();
 
     // Spin until quit. onKey sets `stopped`; we resolve and clean up.
     await new Promise<void>((resolve) => {
       check = setInterval(() => {
-        if (stopped) resolve();
+        if (stopped && !actionInFlight) resolve();
       }, 50);
     });
     return 0;
   } finally {
-    if (timer) clearInterval(timer);
+    if (timer) clearTimeout(timer);
     if (check) clearInterval(check);
-    stdin.off("data", onData);
+    stdin.off("keypress", onKeypress);
+    stdout.off("resize", onResize);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
     stdin.setRawMode(false);
     stdin.pause();
     stdout.write("\x1b[?25h\x1b[?1049l"); // show cursor + restore main screen
@@ -353,9 +440,9 @@ function fireTransitionNotifications(runs: BoardRun[], last: Map<string, string>
 
 type ApplyPlan = { args: string[]; target: string } | { error: string };
 
-function applyArgsFor(row: RunRow): ApplyPlan {
+export function applyArgsFor(row: RunRow): ApplyPlan {
   const r = row.run;
-  if (row.isChild) {
+  if (row.isChild || r.role === "child") {
     if (!r.groupId) return { error: "child run has no group id" };
     return { args: [r.groupId, "--child", r.id], target: r.id };
   }
@@ -375,8 +462,9 @@ async function groupAction(
   repaint: () => void,
   suspend: (fn: () => Promise<unknown>) => Promise<void>,
 ): Promise<void> {
-  const id = row.isChild ? row.run.groupId : row.run.id;
-  if (!id || (!row.isChild && row.run.role !== "group")) {
+  const isChild = row.isChild || row.run.role === "child";
+  const id = isChild ? row.run.groupId : row.run.id;
+  if (!id || (!isChild && row.run.role !== "group")) {
     setBanner(`\x1b[33m${verb} applies to group runs only\x1b[0m`);
     repaint();
     return;
@@ -408,25 +496,27 @@ async function guardLine(ctx: WatchCtx, id: string): Promise<string> {
   }
 }
 
-/** Map a raw stdin chunk to a normalized key name. */
-function parseKey(chunk: string): string {
-  switch (chunk) {
-    case "\x1b[A":
-      return "up";
-    case "\x1b[B":
-      return "down";
-    case "\x1b[C":
-      return "right";
-    case "\x1b[D":
-      return "left";
-    case "\r":
-    case "\n":
+interface Keypress {
+  name?: string;
+  ctrl?: boolean;
+  sequence?: string;
+}
+
+/** Normalize readline's keypress event. Unlike raw `data` chunks, keypress events preserve
+ * escape-sequence boundaries and emit rapid consecutive keys independently. */
+export function normalizeKey(text: string, key: Keypress = {}): string {
+  if (key.ctrl && key.name === "c") return "ctrl-c";
+  switch (key.name) {
+    case "up":
+    case "down":
+    case "right":
+    case "left":
+    case "escape":
+      return key.name;
+    case "return":
+    case "enter":
       return "enter";
-    case "\x1b":
-      return "escape";
-    case "\x03":
-      return "ctrl-c";
     default:
-      return chunk.toLowerCase();
+      return (text || key.sequence || key.name || "").toLowerCase();
   }
 }

@@ -333,17 +333,20 @@ gate. Hooks are configured by the repo owner; see `docs/configuration.md` for th
 - `portico delegate --follow <run_id>` — re-attach to a run's event log (e.g. after `--detach`).
 - `portico runs [--repo .]` — list runs (folded; `--flat` for the legacy flat list). Filter with
   `--status <s1,s2>` and `--since <dur>` (e.g. `30m`, `2h`, `1d`); active runs are tagged `[active]`.
-  Group rows show `children <ready>/<total> ready`. `--watch` opens the live board.
+  Folded filters retain all children when a group or child matches, keeping progress and child-action
+  context intact. Group rows show `children <ready>/<total> ready`. `--watch` opens the live board.
 - `portico watch [--repo .]` — live status board: runs grouped by state (decision-needed on top,
   then working, then done), refreshed on an interval, with inline keys to apply/discard/cancel/
   follow/review/integrate the selected run. Active rows show `idle <ago>` (time since the run's
-  last event) so a stalled or silent run is obvious at a glance; the rightmost column is the run's
-  duration — elapsed so far while in flight, the final `startedAt → completedAt` span once done
+  last event); an in-flight status with no live controller is explicitly marked `inactive`. The
+  rightmost column is the run's duration — elapsed so far while in flight, the final
+  `startedAt → completedAt` span once done
   (preserved across apply/discard, so a slow decision never inflates it). Filter with `--status` /
   `--needs-review` / `--to <agent>` / `--since`. Non-TTY (or `--once` / `--json`) prints a
   one-shot snapshot instead, so it stays scriptable. Interactive terminals use the alternate screen
-  and skip unchanged redraws, so live refreshes do not fill scrollback. Useful when several
-  delegations run in parallel.
+  and skip unchanged redraws, keep the selection in a terminal-sized viewport, adapt columns for
+  display width, and serialize polling. `Ctrl+C` safely leaves a followed log; `--interval` accepts
+  integer milliseconds from 250 to 2147483647. Useful when several delegations run in parallel.
 - `portico status <run_id>` — show a run's artifacts, changed files, tests, and live progress
   (current phase, whether an agent is still running, last event).
 - `portico review <group_id>` — aggregate a group's children for review, with cross-child file overlap and a per-child apply check against the group base (`--ready-only` / `--json` / `--open-diff`).

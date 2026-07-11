@@ -375,6 +375,10 @@ Query parameters:
 | `status` | Comma-separated status allow-list (server-side filter) |
 | `since` | Only runs created within the last N **milliseconds** |
 
+With `flat=true`, filters apply independently to each run. In the default folded view, a group is
+kept when the group itself or any child matches; all of that group's children remain nested in the
+response. This preserves accurate progress totals and the group id needed for child actions.
+
 Response (runs with a live agent carry a transient `_active: true`):
 
 ```json

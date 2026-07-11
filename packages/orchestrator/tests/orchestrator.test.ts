@@ -788,6 +788,17 @@ test("aggregate status: mixed ready and failed → group partial", async () => {
     assert.equal(group.result!.groupSummary!.total, 2);
     assert.equal(group.result!.groupSummary!.ready, 1);
     assert.equal(group.result!.groupSummary!.failed, 1);
+    // Folded filters retain the complete group context. Filtering the flat records first would
+    // drop the failed sibling and misreport this partial group as 1/1 ready.
+    const readyFiltered = await orchestrator.listRuns(repo, { status: ["ready"] });
+    assert.equal(readyFiltered.length, 1);
+    assert.equal(readyFiltered[0]?.id, groupId);
+    const filteredChildren = (readyFiltered[0] as Run & { _children?: Run[] })._children ?? [];
+    assert.equal(filteredChildren.length, 2);
+    assert.deepEqual(new Set(filteredChildren.map((child) => child.status)), new Set(["ready", "failed"]));
+
+    const partialFiltered = await orchestrator.listRuns(repo, { status: ["partial"] });
+    assert.equal((partialFiltered[0] as Run & { _children?: Run[] })._children?.length, 2);
     // Partial group report gives concrete next actions: apply the ready child, resume the failed one.
     const report = await readFile(group.artifacts.reportPath, "utf8");
     assert.match(report, /Apply ready.*--child/);
@@ -1014,7 +1025,12 @@ test("apply group --child applies child diff and sets group applied", async () =
     const groupId = done?.type === "run_done" ? done.runId : "";
     const group = await orchestrator.getRun(repo, groupId);
     const childId = group.run.childRunIds![0];
+    assert.ok(childId);
 
+    await assert.rejects(
+      () => orchestrator.apply(repo, childId),
+      new RegExp(`child of group ${groupId}.*--child ${childId}`),
+    );
     const applied = await orchestrator.apply(repo, groupId, { child: childId });
     assert.equal(applied.run.id, childId);
     assert.equal(applied.run.status, "applied");

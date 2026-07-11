@@ -40,3 +40,20 @@ test("logs --follow prints only new events between polls", async () => {
     console.log = originalLog;
   }
 });
+
+test("logs --follow can be aborted without waiting for the next poll", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalLog = console.log;
+  const started = { type: "run_start", runId: "run_1", status: "running" };
+  globalThis.fetch = async () => new Response(`${JSON.stringify(started)}\n`, { status: 200 });
+  console.log = () => {};
+  const abort = new AbortController();
+  try {
+    const pending = logsCommand(["run_1", "--follow", "--url", "http://127.0.0.1:1"], abort.signal);
+    setTimeout(() => abort.abort(), 20);
+    assert.equal(await pending, 130);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.log = originalLog;
+  }
+});

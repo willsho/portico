@@ -427,7 +427,7 @@ never relaxes a gate:
 | --- | --- |
 | `a` | Apply (shows a one-line guard check first, then asks to confirm) |
 | `d` / `c` | Discard / cancel (with confirm) |
-| `f` | Follow the run's event log |
+| `f` | Follow the run's event log (`Ctrl+C` returns to the board) |
 | `r` / `i` | Review / integrate (group runs) |
 | `enter` | Show the run's status (peek) |
 | `q` / `esc` | Quit |
@@ -436,15 +436,17 @@ never relaxes a gate:
 | --- | --- |
 | `--needs-review` | Shorthand for `--status ready,partial,conflict` |
 | `--to <agent>` | Only runs targeting this agent (keeps a group with a matching child) |
-| `--status <s1,s2>` / `--since <dur>` | Same server-side filters as `runs` |
-| `--interval <ms>` | Poll interval (default `2000`) |
+| `--status <s1,s2>` / `--since <dur>` | Same server-side filters as `runs`; matching groups retain all children |
+| `--interval <ms>` | Poll interval, integer `250..2147483647` (default `2000`) |
 | `--notify` | OS-notify when a run transitions into a decision-needed or failed state |
 | `--once` / `--json` | Print a single snapshot (the default when stdout is not a TTY) and exit |
 
 The board is a hand-written ANSI TUI with no extra dependencies. In an interactive terminal it uses
-the terminal's alternate screen and skips unchanged redraws, so the live refresh does not fill your
-scrollback. When stdout is not a TTY (a pipe or redirect), or with `--once` / `--json`, it prints one
-snapshot and exits so it stays scriptable.
+the terminal's alternate screen, serializes polls, keeps the selected row inside a terminal-sized
+viewport, adapts columns using display width (including CJK/emoji), and skips unchanged redraws.
+Rows whose persisted status is in flight but whose controller is no longer alive are marked
+`inactive`, with the last-event age when available. When stdout is not a TTY (a pipe or redirect), or
+with `--once` / `--json`, it prints one snapshot and exits so it stays scriptable.
 
 ## `portico status`
 

@@ -84,7 +84,7 @@ Options:
   return 0;
 }
 
-export async function logsCommand(args: string[]): Promise<number> {
+export async function logsCommand(args: string[], signal?: AbortSignal): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -126,8 +126,9 @@ Options:
   while (!done) {
     let res: Response;
     try {
-      res = await fetchWithRetry(url, { headers: authHeaders(values.token) });
+      res = await fetchWithRetry(url, { headers: authHeaders(values.token), signal });
     } catch (err) {
+      if (signal?.aborted) return 130;
       printDaemonError(err, url);
       return 1;
     }
@@ -147,15 +148,31 @@ Options:
         index++;
       }
     } catch (err) {
+      if (signal?.aborted) return 130;
       console.error(`[portico] ${err instanceof Error ? err.message : String(err)}`);
       return 1;
     }
 
     if (done || !values.follow) break;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (!(await waitForPoll(1000, signal))) return 130;
   }
 
   return code;
+}
+
+function waitForPoll(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function statusCommand(args: string[]): Promise<number> {
